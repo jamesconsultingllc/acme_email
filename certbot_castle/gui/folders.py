@@ -217,15 +217,22 @@ def _rebase_section(section, moves):
 def browse_command(start):
     """The command that shows a folder dialog on this desktop, or None."""
     if sys.platform.startswith('win'):
+        # A hidden tray process has no foreground window. Show a transparent
+        # owner so the picker stays on top and can be found on the taskbar.
         script = (
+            "$ErrorActionPreference = 'Stop';"
             'Add-Type -AssemblyName System.Windows.Forms;'
             '[Console]::OutputEncoding = [Text.Encoding]::UTF8;'
             '$d = New-Object System.Windows.Forms.FolderBrowserDialog;'
             "$d.Description = '%s. Keep it private and backed up.';"
             '$d.ShowNewFolderButton = $true;'
             '$d.SelectedPath = $env:ACME_EMAIL_START;'
-            '$o = New-Object System.Windows.Forms.Form -Property @{TopMost = $true; ShowInTaskbar = $false};'
-            'if ($d.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) { $d.SelectedPath }' % PROMPT)
+            '$o = New-Object System.Windows.Forms.Form -Property @{'
+            "Text = 'ACME Email - Choose a folder'; StartPosition = 'CenterScreen';"
+            'TopMost = $true; ShowInTaskbar = $true; Opacity = 0};'
+            'try { $o.Show(); $o.Activate();'
+            'if ($d.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) { $d.SelectedPath }'
+            '} finally { $d.Dispose(); $o.Dispose() }' % PROMPT)
         return ['powershell.exe', '-NoProfile', '-NonInteractive', '-STA', '-Command', script]
     if sys.platform == 'darwin':
         return ['osascript', '-e', 'on run argv',
@@ -250,12 +257,21 @@ def browse(start):
         raise JobError('A folder dialog is already open. It may be behind this window.')
     try:
         result = subprocess.run(
-            command, capture_output=True, text=True, encoding='utf-8', errors='replace',
+            command, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding='utf-8', errors='replace',
             env=dict(os.environ, ACME_EMAIL_START=start), timeout=900, check=False,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-    except (OSError, subprocess.TimeoutExpired):
+        if result.returncode:
+            # Windows returns success with no output on Cancel. Other pickers
+            # return 1; AppleScript identifies user cancellation as error -128.
+            if result.returncode == 1 and (command[0] in ('zenity', 'kdialog') or
+                                           (command[0] == 'osascript' and '(-128)' in result.stderr)):
+                return None
+            result.check_returncode()
+    except subprocess.TimeoutExpired:
+        raise JobError('The folder dialog timed out. Choose Browse again or type the folder path.')
+    except (OSError, subprocess.CalledProcessError):
         raise JobError('The folder dialog could not be shown. Type the path of the folder instead.')
     finally:
         _browse_lock.release()
     path = result.stdout.strip().lstrip('\ufeff')
-    return path if result.returncode == 0 and path else None
+    return path or None

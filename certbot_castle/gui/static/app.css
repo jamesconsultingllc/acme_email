@@ -79,7 +79,8 @@ h2 { font-size: 1.35rem; margin: 0 0 0.5rem; }
 .folder-current { font-family: var(--mono); font-size: 0.95rem; overflow-wrap: anywhere; background: var(--paper); border: 1px solid var(--line); border-radius: 6px; padding: 0.7rem 0.9rem; max-width: 44rem; }
 .folder-pick { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin: 0.3rem 0 0.6rem; }
 .folder-pick input:not([type="checkbox"]):not([type="radio"]) { flex: 1 1 18rem; width: auto; margin: 0; font-family: var(--mono); font-size: 0.92rem; }
-.folder-done { font-weight: 600; color: var(--good); margin: 0.5rem 0; }
+.folder-done { font-weight: 600; margin: 0.5rem 0; }
+.folder-done.success { color: var(--good); }
 
 /* Main */
 main { padding: 2.25rem clamp(1.25rem, 4vw, 3.5rem) 4rem; max-width: 62rem; outline: none; }
@@ -104,6 +105,7 @@ main { padding: 2.25rem clamp(1.25rem, 4vw, 3.5rem) 4rem; max-width: 62rem; outl
 .btn.danger:hover { border-color: var(--bad); }
 .btn.danger.solid { background: var(--bad); border-color: var(--bad); color: #fff; }
 .btn:disabled { opacity: 0.5; cursor: default; }
+.btn[aria-disabled="true"] { cursor: wait; }
 .linkish { font: inherit; background: none; border: 0; padding: 0; color: var(--seal-deep); text-decoration: underline; cursor: pointer; }
 .aside { margin-top: 1.5rem; font-size: 0.9rem; }
 

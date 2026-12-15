@@ -52,7 +52,9 @@ The first time, a folder dialog asks where to keep your certificates and private
 The launcher remembers the folder and asks again only if the folder disappears.
 
 ### Change the certificate folder
-Open **Certificate folder** in the interface's menu. It shows where your certificates are stored. Type the path of another folder, or choose **Browse** where a folder dialog is available, then choose **Use this folder**:
+Open **Certificate folder** in the interface's menu. It shows where your certificates are stored. Type a new path or choose **Browse** to open a separate folder picker where available. On Windows, press **Alt+Tab** to switch to the folder picker if it is behind your browser.
+
+Choosing a folder only fills in the path. To switch, choose **Use this folder**:
 
 - With **Copy my certificates and ACME account to the new folder** ticked, the interface copies them, including renewal settings. It then switches to the new folder straight away. The new folder must not already hold certificates. The copy does not depend on the old folder; copying is refused if your certificates link to files outside it. Your current folder is left as it is. Once you have checked the new one, delete the old folder yourself. It still holds copies of your private keys.
 - With it unticked, the interface switches to the certificates that are already in that folder.

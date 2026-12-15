@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 import urllib.parse
+from unittest import mock
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -195,6 +196,34 @@ class GuiTest(unittest.TestCase):
         self.assertEqual(instance.stop(url_file, timeout=0), instance.NOT_STOPPED)
         held.close()
         self.assertEqual(instance.stop(url_file), instance.STOPPED)
+
+    def test_folder_picker_reports_failure_and_allows_retry(self):
+        command = ['powershell.exe']
+        with mock.patch.object(folders, 'browse_command', return_value=command), \
+                mock.patch.object(subprocess, 'run', side_effect=[
+                    subprocess.CompletedProcess(command, 1, '', 'private diagnostic'),
+                    subprocess.CompletedProcess(command, 0, '', ''),
+                    subprocess.CompletedProcess(command, 0, '\ufeff' + self.dir + '\r\n', '')]):
+            response, data = self.call('POST', '/api/folder/browse', {})
+            self.assertEqual(response.status, 400)
+            self.assertIn('Type the path', json.loads(data)['error'])
+            self.assertNotIn(b'private diagnostic', data)
+            for expected in (None, self.dir):
+                response, data = self.call('POST', '/api/folder/browse', {})
+                self.assertEqual(response.status, 200)
+                self.assertEqual(json.loads(data), {'path': expected})
+
+    def test_folder_picker_distinguishes_cancellation_from_errors(self):
+        for program, code, stderr in (('osascript', 1, 'User canceled. (-128)'),
+                                      ('zenity', 1, ''), ('kdialog', 1, '')):
+            with self.subTest(program=program), \
+                    mock.patch.object(folders, 'browse_command', return_value=[program]), \
+                    mock.patch.object(subprocess, 'run') as run:
+                run.return_value = subprocess.CompletedProcess([program], code, '', stderr)
+                self.assertIsNone(folders.browse(self.dir))
+                run.return_value = subprocess.CompletedProcess([program], 2, '', 'failed')
+                with self.assertRaises(JobError):
+                    folders.browse(self.dir)
 
     def test_change_folder_copies_certificates(self):
         make_lineage(self.dir, 'me_example.com', 'me@example.com')

@@ -449,6 +449,9 @@
 
   // ---- Certificate folder ------------------------------------------------
   var folderForm = $('folder-form');
+  var folderBrowse = $('folder-browse');
+  var folderStatus = $('folder-done');
+  var browsePrompt = 'Choose a folder in the new window.';
   var folderBusy = false;
 
   function setFolder(dir) {
@@ -456,47 +459,72 @@
     $('folder-current').textContent = dir;
   }
 
-  function folderRequest(path, body, done) {
+  function setFolderBusy(busy) {
+    folderBusy = busy;
+    folderForm.elements.path.readOnly = busy;
+    folderForm.elements.copy.disabled = busy;
+    // Keep keyboard focus on the button while the native picker is open.
+    folderForm.querySelectorAll('button').forEach(function (button) {
+      button.setAttribute('aria-disabled', String(busy));
+    });
+  }
+
+  function folderRequest(path, body, progress, done) {
     if (folderBusy) return;
-    folderBusy = true;
+    setFolderBusy(true);
     showError($('folder-error'), '');
-    $('folder-done').textContent = '';
-    request('POST', path, body).then(done, function (error) {
+    folderStatus.classList.remove('success');
+    folderStatus.textContent = progress;
+    request('POST', path, body).finally(function () {
+      setFolderBusy(false);
+    }).then(done, function (error) {
       showError($('folder-error'), error.message);
-    }).then(function () { folderBusy = false; });
+      folderStatus.textContent = 'The path in New folder is unchanged.';
+    });
   }
 
   folderForm.addEventListener('submit', function (e) {
     e.preventDefault();
+    if (folderBusy) return;
     var path = folderForm.elements.path.value.trim();
     if (!path) {
+      folderStatus.textContent = '';
       showError($('folder-error'), 'Enter the full path of the new folder' +
-        ($('folder-browse').hidden ? '.' : ', or choose Browse.'));
+        (folderBrowse.hidden ? '.' : ', or choose Browse.'));
       folderForm.elements.path.focus();
       return;
     }
-    folderRequest('/api/folder', { path: path, copy: folderForm.elements.copy.checked }, function (data) {
+    var body = { path: path, copy: folderForm.elements.copy.checked };
+    folderRequest('/api/folder', body, 'Switching certificate folders…', function (data) {
       setFolder(data.config_dir);
       folderForm.elements.path.value = '';
-      $('folder-done').textContent = (data.copied ? 'Your certificates were copied. ' : '') +
+      folderStatus.classList.add('success');
+      folderStatus.textContent = (data.copied ? 'Your certificates were copied. ' : '') +
         'ACME Email now uses ' + data.config_dir + '.';
     });
   });
 
-  $('folder-browse').addEventListener('click', function () {
-    folderRequest('/api/folder/browse', {}, function (data) {
-      if (data.path) folderForm.elements.path.value = data.path;
-      folderForm.elements.path.focus();
+  folderBrowse.addEventListener('click', function () {
+    folderRequest('/api/folder/browse', {}, browsePrompt, function (data) {
+      if (!data.path) {
+        folderStatus.textContent = 'No folder selected. The path is unchanged.';
+        return;
+      }
+      folderForm.elements.path.value = data.path;
+      folderStatus.textContent = 'Folder selected. Choose "Use this folder" to switch.';
+      if (document.activeElement === folderBrowse) folderForm.elements.path.focus();
     });
   });
 
   // ---- Start -------------------------------------------------------------
   request('GET', '/api/state').then(function (state) {
     setFolder(state.config_dir);
-    $('folder-browse').hidden = !state.can_browse;
+    folderBrowse.hidden = !state.can_browse;
     $('folder-temporary').hidden = state.remembers_folder;
     $('version').textContent = 'Version ' + state.version;
-    if (!state.windows) {
+    if (state.windows) {
+      browsePrompt += ' If needed, press Alt+Tab to switch to the folder picker.';
+    } else {
       var outlook = $('choice-outlook');
       outlook.classList.add('unavailable');
       outlook.querySelector('input').disabled = true;
