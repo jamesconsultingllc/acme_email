@@ -23,13 +23,24 @@ pip3 install .
 
 These commands will install all necessary dependencies and required packages. Once the virtual environment is activated, you can proceed to use the client `cli.py`.
 
+### Installing without a checkout
+The client and its Python interface (see [Using the engine from Python](#using-the-engine-from-python)) are packaged as the `certbot-castle` wheel, so they can be installed from a source archive of one pinned commit without Git or a local checkout:
+
+```bash
+pip install https://github.com/jamesconsultingllc/acme_email/archive/<commit-sha>.tar.gz
+```
+
+Replace `<commit-sha>` with the full 40-character commit hash to install.
+
+This fork reports its version as `0.17.2+jclc.1`. The `+jclc.N` local version label marks a build of this fork. It sorts above the stock `0.17.2` release, so the two can be told apart with `pip show certbot-castle` or `certbot_castle.__version__`, and installing the fork replaces a stock install, including an editable one.
+
 ## How to use it
-The ACME Email S/MIME client, implemented in `cli.py`, utilizes the Certbot framework for managing ACME protocols. Although the official software lacks support for S/MIME certification, we've devised a workaround by bypassing certain procedures, primarily the Certificate Signature Request (CSR), to adhere to standard specifications.
+The ACME Email S/MIME client, implemented in the `certbot_castle.client` module and started from the command line with `cli.py`, utilizes the Certbot framework for managing ACME protocols. Although the official software lacks support for S/MIME certification, we've devised a workaround by bypassing certain procedures, primarily the Certificate Signature Request (CSR), to adhere to standard specifications.
 
 Here's how to use the client:
 
 ```plaintext
-usage: cli.py [-h] [-e EMAIL] [-t] [--dry-run] [-n] [-c CONFIG_DIR] [-w WORK_DIR] [-l LOGS_DIR]
+usage: cli.py [-h] [-e EMAIL] [-t] [--dry-run] [--force] [--cert-name CERT_NAME] [-n] [-c CONFIG_DIR] [-w WORK_DIR] [-l LOGS_DIR]
               [--server] [--no-verify-ssl] [--agree-tos] [--contact CONTACT]
               [--imap] [--login LOGIN] [--password PASSWORD] [--host HOST] [--port PORT]
               [--ssl] [--smtp-method {STARTTLS,SSL,plain}] [--smtp-login SMTP_LOGIN] [--smtp-password SMTP_PASSWORD]
@@ -51,7 +62,9 @@ optional arguments:
                         E-mail address to certify. Multiple e-mail addresses are allowed
   -t, --test            Tests the certification from a staging server
   --dry-run             Do not store any file. For testing
-  -n, --non-interactive
+  --force               Force renewal of certificates (renew command)
+  --cert-name CERT_NAME
+                        Renew only the certificate lineage with this name (renew command)  -n, --non-interactive
                         Runs the certification without any user interaction
   -c CONFIG_DIR, --config-dir CONFIG_DIR
                         Configuration directory
@@ -237,6 +250,34 @@ It sounds like the ACME Email S/MIME client is quite versatile and feature-rich.
 - **Open Source**: Free and open-source software, developed with Python.
 
 Overall, these features make the ACME Email S/MIME client a comprehensive tool for managing S/MIME certificates with various customization and automation options.
+
+## Using the engine from Python
+Besides the `cli.py` command line, the installed `certbot-castle` package exposes the client as a Python module. Another program, such as a graphical interface kept in a separate project, can drive it without a copy of this repository:
+
+```python
+from certbot_castle import client
+
+args = client.parse_args(["renew", "--cert-name", "alice_example.com", "--dry-run"])
+client.process_args(args)
+client.main(args, displayer=display)
+```
+
+The following three functions are the supported boundary between the engine and its callers:
+
+- `client.parse_args(argv=None)` builds the argument namespace from a list of command-line arguments, or from the process arguments when `argv` is omitted. It validates them exactly as `cli.py` does: it raises `SystemExit` on invalid arguments and, because it calls `process_args`, `argparse.ArgumentTypeError` for wildcard e-mail addresses.
+- `client.process_args(args)` validates a namespace. Wildcard e-mail addresses raise `argparse.ArgumentTypeError`.
+- `client.main(args, displayer=None)` runs the `cert`, `revoke` or `renew` command selected by `args.command`. Errors while preparing or running the command are raised as exceptions, usually `certbot.errors.Error`. `renew` reports a failure to renew one lineage through the display instead of raising, and continues with the next lineage.
+
+Everything else in the package is internal and may change without notice. This includes the other functions of `certbot_castle.client`, names that start with an underscore, and the `certbot_castle.plugins` package. Certbot still finds the plugins through the `certbot.plugins` entry points that the wheel declares, so callers do not register anything.
+
+Notes for callers:
+
+- `args` is the same `argparse.Namespace` that `cli.py` uses, with the same options and meaning. A caller can also build its own namespace from the options listed in the usage text above. `--cert-name` is optional, and a namespace without a `cert_name` attribute renews every lineage.
+- `renew --cert-name NAME` renews only the lineage called `NAME`; an empty name matches no lineage. The lineage name is the file name of its renewal configuration without `.conf`. The `cert` command names a new lineage after the first e-mail address, replacing every character other than letters, digits, `-`, `_` and `.` with `_`, so `alice@example.com` becomes `alice_example.com`.
+- `displayer` replaces the display object that receives the client's messages and prompts. It must provide the methods of Certbot's `FileDisplay`: `notification`, `menu`, `input`, `yesno`, `checklist` and `directory_select`. When it is omitted, Certbot's own console display is used, as with `cli.py`.
+- Two things still go through the process streams rather than the displayer: the interactive authenticator prints the challenge response to standard output, and the installer reads a missing PKCS#12 passphrase with `getpass`. A caller without a console should pass `--passphrase` or `--no-passphrase` and choose an automatic authenticator such as `--imap` or `--file-validate`, or else capture standard output and replace `getpass.getpass`.
+- The functions set Certbot's logging and display for the whole process, so run one command per process.
+- On Windows, Certbot refuses to run in a shell without administrative rights.
 
 ## TL;DR (some technical aspects)
 # Summary:

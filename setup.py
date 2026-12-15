@@ -27,7 +27,7 @@ if sys.platform.startswith('win32'):
 
 setup(
     name='certbot-castle',
-    packages=find_packages(),
+    packages=find_packages(exclude=['tests', 'tests.*']),
     version=version,
     description='ACME E-mail S/MIME client for CASTLE Platform ACME',
     license='GPLv3',
