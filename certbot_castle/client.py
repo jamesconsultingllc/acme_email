@@ -28,6 +28,7 @@ from certbot import interfaces
 from certbot.compat import misc
 
 from certbot_castle import csr as csr_util
+from certbot_castle import credentials
 from certbot_castle.utils import get_root_ca_certs
 
 from cryptography import x509
@@ -67,11 +68,10 @@ def _csr_get_and_enroll_cert(config, le_client, key_path, email):
             config
         )
 
-def _append_auth_installer_args(args, cli_args, allow_interactive=True):
+def _append_auth_installer_args(args, cli_args, credential_id, allow_interactive=True):
     if (args.imap):
         cli_args.extend(['-a','castle-imap'])
-        cli_args.extend(['--castle-imap-login',args.login])
-        cli_args.extend(['--castle-imap-password',args.password])
+        cli_args.extend(['--castle-imap-credential-id', credential_id])
         cli_args.extend(['--castle-imap-host',args.host])
         if (args.port):
             cli_args.extend(['--castle-imap-port',args.port])
@@ -81,10 +81,6 @@ def _append_auth_installer_args(args, cli_args, allow_interactive=True):
             cli_args.extend(['--castle-imap-no-verify-ssl'])
         if (args.smtp_method):
             cli_args.extend(['--castle-imap-smtp-method',args.smtp_method])
-        if (args.smtp_login):
-            cli_args.extend(['--castle-imap-smtp-login',args.smtp_login])
-        if (args.smtp_password):
-            cli_args.extend(['--castle-imap-smtp-password',args.smtp_password])
         cli_args.extend(['--castle-imap-smtp-host',args.smtp_host])
         if (args.smtp_port):
             cli_args.extend(['--castle-imap-smtp-port',args.smtp_port])
@@ -112,7 +108,7 @@ def _append_auth_installer_args(args, cli_args, allow_interactive=True):
     if (args.no_passphrase):
         cli_args.extend(['--castle-installer-no-passphrase'])
     elif (args.passphrase):
-        cli_args.extend(['--castle-installer-passphrase',args.passphrase])
+        cli_args.extend(['--castle-installer-credential-id', credential_id])
     if (args.contact):
         cli_args.extend(['-m',args.contact])
     if (args.agree_tos):
@@ -194,6 +190,10 @@ def root_cert_advise():
         display_util.notification(text,pause=False)
 
 def request_cert(args, config):
+    with credentials.for_request(args, config.renewal_configs_dir) as credential_id:
+        _request_cert(args, credential_id)
+
+def _request_cert(args, credential_id):
     root_cert_advise()
     cli_args = prepare_cli_args(args)
     if (args.dry_run):
@@ -205,7 +205,7 @@ def request_cert(args, config):
     for email in args.email:
         cli_args.extend(['-d',email])
     cli_args.extend(['--csr',csr.file])
-    _append_auth_installer_args(args, cli_args)
+    _append_auth_installer_args(args, cli_args, credential_id)
 
     config,plugins = prepare_config(cli_args)
     config.key_path = key.file
@@ -306,28 +306,36 @@ def renew_certs(args, config):
     cli_args = prepare_cli_args(args)
     if (args.dry_run):
         cli_args.extend(['--dry-run'])
-    config,plugins = prepare_config(cli_args)
+    config, _ = prepare_config(cli_args)
 
     renewed = 0
     failed = []
+    setup_failures = []
     parse_failures = 0
     only_cert_name = getattr(args, 'cert_name', None)
     for renewal_file in storage.renewal_conf_files(config):
         if only_cert_name is not None and storage.lineagename_for_filename(renewal_file) != only_cert_name:
             continue
         display_util.notification("Processing\n" + renewal_file, pause=False)
-        lineage_config = copy.deepcopy(config)
-        lineage = renewal.reconstitute(lineage_config, renewal_file)
-        if lineage is None:
-            parse_failures += 1
-            continue
-        if (not args.force) and (not _should_renew_now(lineage.cert_path)):
-            continue
-
         try:
+            credentials.require_protected(renewal_file)
+            lineage_config = copy.deepcopy(config)
+            lineage = renewal.reconstitute(lineage_config, renewal_file)
+            if lineage is None:
+                parse_failures += 1
+                continue
+            if (not args.force) and (not _should_renew_now(lineage.cert_path)):
+                continue
+            # Certbot caches prepared plugins, including credentials, in the registry.
+            plugins = plugins_disco.PluginsRegistry.find_all()
             installer, auth = plug_sel.choose_configurator_plugins(lineage_config, plugins, "certonly")
-        except errors.PluginSelectionError as e:
-            logger.info("Could not choose appropriate plugin for %s: %s", renewal_file, e)
+        except credentials.StoreUnavailable:
+            raise
+        except (credentials.CredentialError, errors.PluginSelectionError, errors.AuthorizationError) as error:
+            message = (str(error) if isinstance(error, credentials.CredentialError)
+                       else 'Cannot initialize renewal. Check the authenticator and mail settings.')
+            display_util.notification(message, pause=False)
+            setup_failures.append(message)
             continue
         le_client = certbot_main._init_le_client(lineage_config, auth, installer)
 
@@ -359,6 +367,8 @@ def renew_certs(args, config):
                 except (TypeError, AttributeError):
                     certbot_main._install_cert(lineage_config, le_client, emails, lineage=lineage)
             renewed += 1
+        except credentials.CredentialError:
+            raise
         except Exception as e:
             failed.append((lineage.lineagename, lineage.fullchain_path, str(e)))
             display_util.notification(
@@ -369,6 +379,9 @@ def renew_certs(args, config):
             if csr and getattr(csr, 'file', None):
                 util.safely_remove(csr.file)
 
+    if setup_failures:
+        raise credentials.CredentialError(
+            f'{renewed} renewed, {len(setup_failures)} could not start. {setup_failures[0]}')
     if config.dry_run:
         display_util.notify("The dry run was successful.")
     if failed and renewed == 0:

@@ -19,6 +19,8 @@ INSTALL_REQUIRES = [
     'imapclient',
     'dkimpy',
     'cryptography>=3.3',
+    'keyring>=25,<26',
+    'configobj',
     'psutil'
 ]
 

@@ -8,6 +8,7 @@ from certbot import errors
 from certbot.plugins import common
 from certbot.compat import os
 from certbot.display import util as display_util
+from certbot_castle import credentials
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
@@ -23,7 +24,7 @@ class Installer(common.Plugin, interfaces.Installer, metaclass=abc.ABCMeta):
     def add_parser_arguments(cls, add):
 
         add('no-passphrase',help='Installs the PKCS12 without passphrase. Use with CAUTION: the PKCS12 file contains the private key',action='store_true')
-        add('passphrase',help='Passphrase to use for the PKCS12 generation. This passpharse will be used for private key encryption')
+        add('credential-id', help='OS credential store reference for the PKCS12 passphrase')
 
     def more_info(self):  # pylint: disable=missing-function-docstring
         return("This installer generates the PKCS12/PFX container once the certificate is issued. ")
@@ -32,7 +33,24 @@ class Installer(common.Plugin, interfaces.Installer, metaclass=abc.ABCMeta):
         return []
 
     def prepare(self):
-        pass
+        reference = self.conf('credential-id')
+        if reference is not None:
+            if self.conf('no-passphrase'):
+                raise credentials.CredentialError('Conflicting PKCS12 protection settings.')
+            self._passphrase = credentials.passphrase(reference)
+        elif not self.conf('no-passphrase') and not self.config.dry_run and self.config.installer == self.name:
+            self._passphrase = self._prompt_passphrase()
+
+    @staticmethod
+    def _prompt_passphrase():
+        display_util.notification('A passphrase is needed for protecting the PKCS12 container.', pause=False)
+        while True:
+            value = getpass.getpass('Enter passphrase: ')
+            if not value:
+                raise credentials.CredentialError('Enter a nonempty passphrase to protect the PKCS12 file.')
+            if value == getpass.getpass('Re-enter passphrase: '):
+                return value
+            display_util.notify('Passphrases do not match.')
 
     def deploy_cert(self, domain, cert_path, key_path, chain_path=None, fullchain_path=None):
 
@@ -45,20 +63,14 @@ class Installer(common.Plugin, interfaces.Installer, metaclass=abc.ABCMeta):
         privkey = serialization.load_pem_private_key(open(key_path,'rb').read(), password=None)
         logger.debug('Loading chain ')
         chain = x509.load_pem_x509_certificate(open(chain_path,'rb').read())
-        passphrase = None
-        if (not self.conf('no-passphrase')):
-            if (self.conf('passphrase')):
-                passphrase = self.conf('passphrase').encode('utf-8')
-            else:
-                text = 'A passphrase is needed for protecting the PKCS12 container. '
-                display_util.notification(text,pause=False)
-                pf = getpass.getpass('Enter passphrase: ')
-                vpf = getpass.getpass('Re-enter passphrase: ')
-                while (pf != vpf):
-                    display_util.notify('Passphrases do not match.')
-                    vpf = getpass.getpass('Re-enter passphrase: ')
-                passphrase = pf.encode('utf-8')
-        algo = serialization.BestAvailableEncryption(passphrase) if passphrase else serialization.NoEncryption()
+        if self.conf('no-passphrase'):
+            algo = serialization.NoEncryption()
+        else:
+            value = getattr(self, '_passphrase', None)
+            if not value:
+                reference = self.conf('credential-id')
+                value = credentials.passphrase(reference) if reference is not None else self._prompt_passphrase()
+            algo = serialization.BestAvailableEncryption(value.encode('utf-8'))
         if isinstance(domain, list):
             domain = domain[0]
         pfxdata = pkcs12.serialize_key_and_certificates(name=domain.encode('utf-8'), key=privkey, cert=cert, cas=[chain], encryption_algorithm=algo)

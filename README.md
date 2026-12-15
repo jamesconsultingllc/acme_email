@@ -32,7 +32,7 @@ pip install https://github.com/jamesconsultingllc/acme_email/archive/<commit-sha
 
 Replace `<commit-sha>` with the full 40-character commit hash to install.
 
-This fork reports its version as `0.17.2+jclc.1`. The `+jclc.N` local version label marks a build of this fork. It sorts above the stock `0.17.2` release, so the two can be told apart with `pip show certbot-castle` or `certbot_castle.__version__`, and installing the fork replaces a stock install, including an editable one.
+This fork reports its version as `0.17.2+jclc.2`. The `+jclc.N` local version label marks a build of this fork. It sorts above the stock `0.17.2` release, so the two can be told apart with `pip show certbot-castle` or `certbot_castle.__version__`, and installing the fork replaces a stock install, including an editable one.
 
 ## How to use it
 The ACME Email S/MIME client, implemented in the `certbot_castle.client` module and started from the command line with `cli.py`, utilizes the Certbot framework for managing ACME protocols. Although the official software lacks support for S/MIME certification, we've devised a workaround by bypassing certain procedures, primarily the Certificate Signature Request (CSR), to adhere to standard specifications.
@@ -146,6 +146,14 @@ openssl pkcs12 -export -legacy -in cert.pem -out cert-legacy.pfx
 ```
 
 Replace the filenames as needed. The intermediate PEM contains the private key, so protect it and remove it after conversion.
+
+### Renewal credentials
+
+For new requests, the client saves IMAP and separate SMTP logins and passwords and any supplied `--passphrase` in **Windows Credential Manager**, **macOS Keychain** or **Linux Secret Service**. The last option requires an accessible desktop keyring and session D-Bus. Use the same OS account for renewal. The client verifies the write before issuance. No plaintext or alternative keyring fallback is used. If access fails, unlock the original store and retry. If the entry is lost or mail server settings have changed, request a certificate with fresh credentials. Use IMAP SSL and SMTP STARTTLS or SSL; storage protection does not encrypt the network connection.
+
+Certbot gets random references (`castle_imap_credential_id` and `castle_installer_credential_id`), not the credential values. The mail server settings, certificate, private key and identifiers still need a private folder and protected backups. A dry-run request uses memory only for credentials. A passphrase entered at the installer's interactive prompt or used to open a file for revocation is not saved. Supplying secrets to a shell can expose them in history and process listings; prefer the GUI or the in-process API.
+
+Existing plaintext renewal files are not converted automatically. Use **Protect saved credentials** in the GUI or explicitly call `certbot_castle.credentials.protect_file(config_dir, name)` for one trusted certificate name (without `.conf`). This replaces the selected file only after verifying storage. It does not erase older logs, copies or backups. Protect those separately and rotate exposed passwords. Keep using this engine for protected files; older versions cannot resolve these references.
 
 ### Example
 

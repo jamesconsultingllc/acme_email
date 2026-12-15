@@ -11,7 +11,7 @@ from certbot import errors
 from certbot.plugins import common
 from certbot.display import util as display_util
 
-from certbot_castle import challenge
+from certbot_castle import challenge, credentials
 
 import imapclient, imaplib
 from smtplib import SMTP, SMTP_SSL, SMTPServerDisconnected
@@ -24,6 +24,8 @@ from email import policy
 from . import castle
 
 logger = logging.getLogger(__name__)
+# IMAPClient debug logs include the authenticated user and wire traffic.
+logging.getLogger('imapclient').setLevel(logging.WARNING)
 
 class Authenticator(common.Plugin, interfaces.Authenticator, metaclass=abc.ABCMeta):
 
@@ -47,7 +49,10 @@ class Authenticator(common.Plugin, interfaces.Authenticator, metaclass=abc.ABCMe
             ssl=True if self.conf('ssl') else False,
             ssl_context=context
         )
-        self.imap.login(self.conf('login'), self.conf('password'))
+        try:
+            self.imap.login(self._mail['login'], self._mail['password'])
+        except (imapclient.exceptions.IMAPClientError, imaplib.IMAP4.error, OSError, ValueError):
+            raise errors.AuthorizationError('IMAP sign-in failed. Check the mailbox credentials.') from None
         self.imap.select_folder('INBOX')
         self.__pending_idle_responses.extend((message, b'EXISTS') for message in self.imap.search(['UNSEEN']))
         if b'IDLE' not in self.imap.capabilities():
@@ -58,8 +63,8 @@ class Authenticator(common.Plugin, interfaces.Authenticator, metaclass=abc.ABCMe
         method = self.conf('smtp-method')
         smtp_server = self.conf('smtp-host') if self.conf('smtp-host') else self.conf('host')
         port = self.conf('smtp-port') if self.conf('smtp-port') else self.conf('port')
-        login = self.conf('smtp-login') if self.conf('smtp-login') else self.conf('login')
-        password = self.conf('smtp-password') if self.conf('smtp-password') else self.conf('password')
+        login = self._mail['smtp_login'] or self._mail['login']
+        password = self._mail['smtp_password'] or self._mail['password']
         if (method == 'STARTTLS'):
             port = port if port else 587
             self.smtp = SMTP(smtp_server,port=port)
@@ -72,7 +77,10 @@ class Authenticator(common.Plugin, interfaces.Authenticator, metaclass=abc.ABCMe
         else:
             port = port if port else 25
             self.smtp = SMTP(smtp_server,port=port)
-        self.smtp.login(login,password)
+        try:
+            self.smtp.login(login, password)
+        except (OSError, ValueError):
+            raise errors.AuthorizationError('SMTP sign-in failed. Check the mailbox credentials.') from None
 
     def __init__(self, *args, **kwargs):
         super(Authenticator, self).__init__(*args, **kwargs)
@@ -81,16 +89,13 @@ class Authenticator(common.Plugin, interfaces.Authenticator, metaclass=abc.ABCMe
 
     @classmethod
     def add_parser_arguments(cls, add):
-        add('login',help='IMAP login')
-        add('password',help='IMAP password')
+        add('credential-id', help='OS credential store reference for the mailbox')
         add('host',help='IMAP server host')
         add('port',help='IMAP server port')
         add('ssl',help='IMAP SSL',action='store_true')
         add('no-verify-ssl',help='skip the SSL/TLS certificate verification',action='store_true')
 
         add('smtp-method',help='SMTP method {STARTTLS,SSL,plain}',choices= ['STARTTLS','SSL','plain'])
-        add('smtp-login',help='IMAP login')
-        add('smtp-password',help='IMAP password')
         add('smtp-host',help='IMAP server host')
         add('smtp-port',help='IMAP server port')
 
@@ -99,6 +104,9 @@ class Authenticator(common.Plugin, interfaces.Authenticator, metaclass=abc.ABCMe
                "It configures an IMAP and SMTP e-mail clients to receive and answer ACME challenges. ")
 
     def prepare(self):  # pylint: disable=missing-function-docstring
+        if self.conf('credential-id') is None and self.config.authenticator != self.name:
+            raise errors.NoInstallationError('No CASTLE mailbox configured.')
+        self._mail = credentials.mailbox(self.conf)
         context = ssl.create_default_context()
         if self.conf('no_verify_ssl'):
             context.check_hostname = False
