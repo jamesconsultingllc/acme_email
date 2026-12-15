@@ -1,5 +1,6 @@
 import logging
 import abc
+import time
 
 logging.basicConfig(
     format='%(asctime)s - %(levelname)s: %(message)s',
@@ -30,23 +31,13 @@ logging.getLogger('imapclient').setLevel(logging.WARNING)
 class Authenticator(common.Plugin, interfaces.Authenticator, metaclass=abc.ABCMeta):
 
     description = "Automatic S/MIME challenge by using IMAP integration"
-    __in_idle = False
-
-    def __set_idle(self, mode):
-        if (mode == True and self.__in_idle == False):
-            self.imap.idle()
-            self.__in_idle = True
-        elif (mode == False and self.__in_idle == True):
-            self.imap.idle_done()
-            self.__in_idle = False
 
     def _connect_imap(self, context, *, recovering=False):
-        self.__pending_idle_responses = []
         try:
             self.imap = imapclient.IMAPClient(
                 self.conf('host'),
                 port=self.conf('port'),
-                use_uid=False,
+                use_uid=True,
                 ssl=True if self.conf('ssl') else False,
                 ssl_context=context
             )
@@ -58,15 +49,19 @@ class Authenticator(common.Plugin, interfaces.Authenticator, metaclass=abc.ABCMe
             self.imap.login(self._mail['login'], self._mail['password'])
         except (imapclient.exceptions.IMAPClientError, imaplib.IMAP4.error, OSError, ValueError):
             raise errors.AuthorizationError('IMAP sign-in failed. Check the mailbox credentials.') from None
-        self.imap.select_folder('INBOX')
+        inbox = self.imap.select_folder('INBOX')
         if b'IDLE' not in self.imap.capabilities():
             raise errors.AuthorizationError('IMAP server does not support IDLE. Cannot continue.')
-        # The initial connection precedes the ACME order. Only a reconnect can
-        # have missed the challenge while disconnected.
+        # SELECT precedes the order. Preserve its boundary across disconnects,
+        # even if the challenge arrived before we could enter IDLE.
         if recovering:
-            unread = self.imap.search(['UNSEEN', 'SUBJECT', 'ACME: '])
-            self.__pending_idle_responses.extend((message, b'EXISTS') for message in unread)
-        self.__idle(True)
+            if inbox.get(b'UIDVALIDITY') != self._uid_validity:
+                raise errors.AuthorizationError('IMAP INBOX changed during the request. Please try again.')
+        else:
+            if not inbox.get(b'UIDNEXT') or not inbox.get(b'UIDVALIDITY'):
+                raise errors.AuthorizationError('IMAP server did not provide stable INBOX message IDs.')
+            self._first_uid = inbox[b'UIDNEXT']
+            self._uid_validity = inbox[b'UIDVALIDITY']
 
     def _connect_smtp(self, context):
         method = self.conf('smtp-method')
@@ -95,8 +90,6 @@ class Authenticator(common.Plugin, interfaces.Authenticator, metaclass=abc.ABCMe
         super(Authenticator, self).__init__(*args, **kwargs)
         self.imap = None
         self.smtp = None
-        self.__in_idle = False
-        self.__pending_idle_responses = []
 
     @classmethod
     def add_parser_arguments(cls, add):
@@ -123,79 +116,101 @@ class Authenticator(common.Plugin, interfaces.Authenticator, metaclass=abc.ABCMe
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
         self._imap_ssl_context = context
-        self._connect_imap(context)
-        self._connect_smtp(context)
+        try:
+            self._connect_imap(context)
+            self._connect_smtp(context)
+        except (errors.Error, imaplib.IMAP4.error, OSError):
+            self.cleanup([])
+            raise
 
     def get_chall_pref(self, domain):
         # pylint: disable=unused-argument,missing-function-docstring
         return [challenge.EmailReply00]
 
     def perform(self, achalls):  # pylint: disable=missing-function-docstring
-        # Each lineage has its own plugin. Keep its prepared connections and
-        # queued notifications unless Certbot already cleaned up an earlier batch.
+        # Each lineage has its own plugin and prepared mail connections.
         if self.imap is None or self.smtp is None:
             self.prepare()
         return [self._perform_emailreply00(achall) for achall in achalls]
 
-    def _perform_emailreply00(self, achall):
-        response, _ = achall.challb.response_and_validation(achall.account_key)
+    def _wait_for_mail(self, timeout):
+        try:
+            self.imap.idle()
+        except imaplib.IMAP4.abort:
+            raise
+        except imapclient.exceptions.IMAPClientError:
+            # IMAPClient rejects unsolicited FETCH/EXISTS before the IDLE
+            # continuation. Drain to the continuation, not past a tagged failure.
+            raw = self.imap._imap
+            while raw.tagged_commands[self.imap._idle_tag] is None:
+                if raw._get_response() is None:
+                    break
+            else:
+                raise
+        else:
+            self.imap.idle_check(timeout=timeout)
+        self.imap.idle_done()
 
+    def _challenge_messages(self):
+        deadline = time.monotonic() + 60
+        examined = set()
+        reconnects = 0
+        while True:
+            try:
+                # EXISTS is a mailbox count, not a message ID. Use IDLE only
+                # to wake up; a UID search also covers arrivals during DONE.
+                uids = self.imap.search(['UID', f'{self._first_uid}:*', 'UNSEEN', 'UNDELETED', 'SUBJECT', 'ACME: '])
+                for uid in sorted(uids, reverse=True):
+                    # A range ending in * can include the last older UID.
+                    if uid < self._first_uid or uid in examined:
+                        continue
+                    data = self.imap.fetch(uid, ['BODY.PEEK[]']).get(uid, {})
+                    examined.add(uid)
+                    if b'BODY[]' in data:
+                        yield uid, email.message_from_bytes(data[b'BODY[]'], _class=EmailMessage, policy=policy.default)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                self._wait_for_mail(min(5, remaining))
+            except (imaplib.IMAP4.abort, OSError):
+                self._discard_imap()
+                if reconnects >= 2 or time.monotonic() >= deadline:
+                    raise errors.AuthorizationError('IMAP connection repeatedly dropped. Please try again.') from None
+                logger.warning("IMAP connection dropped. Reconnecting...")
+                reconnects += 1
+                self._connect_imap(self._imap_ssl_context, recovering=True)
+
+    def _perform_emailreply00(self, achall):
         text = 'A challenge request for S/MIME certificate has been sent. In few minutes, ACME server will send a challenge e-mail to requested recipient {}. You do not need to take ANY action, as it will be replied automatically.'.format(achall.domain)
         display_util.notification(text,pause=False)
-        sent = False
-        for i in range(60):
-            idle_resp = self.__pending_idle_responses
-            self.__pending_idle_responses = []
-            try:
-                idle_resp.extend(self.imap.idle_check(timeout=1))
-            except (imaplib.IMAP4.abort, OSError):
-                logger.warning("IMAP IDLE connection dropped. Reconnecting...")
-                self._discard_imap()
-                self._connect_imap(self._imap_ssl_context, recovering=True)
+        for uid, msg in self._challenge_messages():
+            if not msg.get('Subject'):
                 continue
-            for msg in idle_resp:
-                # Unsolicited FETCH updates can include a third item with flags.
-                if len(msg) != 2:
-                    continue
-                uid, state = msg
-                if state == b'EXISTS':
-                    self.__idle(False)
-                    respo = self.imap.fetch(uid, ['RFC822'])
-                    for message_id, data in respo.items():
-                        if (b'RFC822' in data):
-                            msg = email.message_from_bytes(data[b'RFC822'],_class=EmailMessage,policy=policy.default)
-                            try:
-                                response,body = castle.utils.ProcessEmailChallenge(msg, achall)
-                                if ('Reply-To' in msg):
-                                    to = msg['Reply-To']
-                                else:
-                                    to = msg['From']
-                                me = msg['To']
-                                message = 'From: {}\n'.format(me)
-                                message += 'To: {}\n'.format(to)
-                                message += 'In-Reply-To: {}\n'.format(msg['Message-ID'])
-                                message += 'Subject: Re: {}\n\n'.format(msg['Subject'])
-                                message += body
-                                try:
-                                    self.smtp.sendmail(me,to,message)
-                                except (SMTPServerDisconnected, OSError):
-                                    logger.warning("SMTP connection dropped. Reconnecting...")
-                                    self._connect_smtp(self._imap_ssl_context)
-                                    self.smtp.sendmail(me,to,message)
+            try:
+                response, body = castle.utils.ProcessEmailChallenge(msg, achall)
+            except (castle.utils.BadSubject, castle.utils.FromAddressMismatch, castle.utils.ReceiptAddressMismatch):
+                continue
+            except castle.exception.Error as exc:
+                raise errors.AuthorizationError(str(exc)) from None
+            to = msg.get('Reply-To', msg['From'])
+            me = msg['To']
+            message = 'From: {}\n'.format(me)
+            message += 'To: {}\n'.format(to)
+            message += 'In-Reply-To: {}\n'.format(msg['Message-ID'])
+            message += 'Subject: Re: {}\n\n'.format(msg['Subject'])
+            message += body
+            try:
+                self.smtp.sendmail(me, to, message)
+            except (SMTPServerDisconnected, OSError):
+                logger.warning("SMTP connection dropped. Reconnecting...")
+                self._connect_smtp(self._imap_ssl_context)
+                self.smtp.sendmail(me, to, message)
 
-                                self.imap.add_flags(message_id,imapclient.SEEN)
-                                self.imap.add_flags(message_id,imapclient.DELETED)
-                                display_util.notification('The ACME response has been sent successfully!',pause=False)
-                                sent = True
-                            except (castle.utils.FromAddressMismatch, castle.utils.ReceiptAddressMismatch): #email not from challenge, continue
-                                continue
-                            except castle.exception.Error as e:
-                                raise errors.AuthorizationError(e.message)
-            if (sent):
-                break
-            else:
-                self.__idle(True) #no luck, we put the server in IDLE again
-        return response
+            self.imap.add_flags(uid, imapclient.SEEN)
+            self.imap.add_flags(uid, imapclient.DELETED)
+            display_util.notification('The ACME response has been sent successfully!', pause=False)
+            return response
+        raise errors.AuthorizationError('Timed out waiting for a new ACME challenge email in INBOX.')
 
     def _discard_imap(self):
         try:
@@ -203,12 +218,10 @@ class Authenticator(common.Plugin, interfaces.Authenticator, metaclass=abc.ABCMe
         except OSError:
             logger.debug("IMAP connection already closed.")
         self.imap = None
-        self.__in_idle = False
 
     def cleanup(self, achalls):  # pylint: disable=missing-function-docstring
         if self.imap is not None:
             try:
-                self.__idle(False)
                 self.imap.logout()
             except (imaplib.IMAP4.error, OSError):
                 self._discard_imap()
@@ -219,24 +232,3 @@ class Authenticator(common.Plugin, interfaces.Authenticator, metaclass=abc.ABCMe
             except OSError:
                 logger.debug("SMTP connection already closed.")
             self.smtp = None
-
-    def __idle(self,on):
-        if (on == True):
-            if (not self.__in_idle):
-                self.imap._imap.response('EXISTS')
-                try:
-                    self.imap.idle()
-                except imapclient.exceptions.IMAPClientError:
-                    _, exists = self.imap._imap.response('EXISTS')
-                    if exists and exists != [None]:
-                        self.__pending_idle_responses.extend((int(count), b'EXISTS') for count in exists)
-                    # IDLE can start with unsolicited responses other than EXISTS, such as FETCH.
-                    while self.imap._imap._get_response() is not None:
-                        _, exists = self.imap._imap.response('EXISTS')
-                        if exists and exists != [None]:
-                            self.__pending_idle_responses.extend((int(count), b'EXISTS') for count in exists)
-            self.__in_idle = True
-        else:
-            if (self.__in_idle):
-                self.imap.idle_done()
-            self.__in_idle = False

@@ -19,6 +19,14 @@ from certbot_castle.plugins import imap, installer
 from test_client import _self_signed
 
 
+def _inbox(next_uid=3, validity=9):
+    inbox = mock.MagicMock()
+    inbox.capabilities.return_value = [b'IDLE']
+    inbox.select_folder.return_value = {b'UIDNEXT': next_uid, b'UIDVALIDITY': validity}
+    inbox.search.return_value = []
+    return inbox
+
+
 class MemoryStore:
     def __init__(self):
         self.entries = {}
@@ -74,9 +82,8 @@ class CredentialTest(unittest.TestCase):
             self.assertEqual(params[credentials.PFX_ID], reference)
             config = self.restore(params)
             auth = imap.Authenticator(config, 'castle-imap')
-            with mock.patch.object(imap.imapclient, 'IMAPClient') as conn, \
-                    mock.patch.object(imap, 'SMTP') as smtp, mock.patch.object(auth, '_Authenticator__idle'):
-                conn.return_value.capabilities.return_value = [b'IDLE']
+            with mock.patch.object(imap.imapclient, 'IMAPClient', return_value=_inbox()) as conn, \
+                    mock.patch.object(imap, 'SMTP') as smtp:
                 auth.prepare()
                 conn.return_value.login.assert_called_once_with(self.args.login, self.args.password)
                 smtp.return_value.login.assert_called_once_with(self.args.smtp_login, self.args.smtp_password)
@@ -216,18 +223,19 @@ class CredentialTest(unittest.TestCase):
             self.assertNotIn('smtp-secret', str(caught.exception))
         self.backend.assert_not_called()
 
-    def test_challenge_uses_prepared_mail_connections_until_cleanup(self):
+    def _mail_authenticator(self):
         with credentials.for_request(self.args, self.renewal_dir) as reference:
-            auth = imap.Authenticator(self.restore(self.save_params(reference)), 'castle-imap')
-        inbox = mock.MagicMock()
-        inbox.capabilities.return_value = [b'IDLE']
-        inbox.search.return_value = [2]  # Unread before the order was created.
-        inbox.idle_check.return_value = [(3, b'FETCH', (b'FLAGS', ())), (4, b'EXISTS')]
-        inbox.fetch.return_value = {4: {b'RFC822': (
+            return imap.Authenticator(self.restore(self.save_params(reference)), 'castle-imap')
+
+    def test_challenge_uses_prepared_mail_connections_until_cleanup(self):
+        auth = self._mail_authenticator()
+        inbox = _inbox()
+        inbox.search.side_effect = [[2], [4, 5]]
+        inbox.idle_check.return_value = [(3, b'FETCH', (b'FLAGS', ())), (12, b'EXISTS')]
+        inbox.fetch.return_value = {5: {b'BODY[]': (
             b'From: test@acme.invalid\r\nTo: offline@example.invalid\r\n'
             b'Message-ID: <test@acme.invalid>\r\nSubject: ACME: test\r\n\r\n')}}
         challenge = mock.Mock(domain='offline@example.invalid')
-        challenge.challb.response_and_validation.return_value = ('initial', None)
         with mock.patch.object(imap.imapclient, 'IMAPClient',
                                side_effect=[inbox, ssl.SSLEOFError('unexpected second handshake')]) as connect, \
                 mock.patch.object(imap, 'SMTP') as smtp, mock.patch.object(imap, 'display_util'), \
@@ -235,9 +243,12 @@ class CredentialTest(unittest.TestCase):
             auth.prepare()
             self.assertEqual(auth.perform([challenge]), ['answer'])
             connect.assert_called_once()
+            self.assertTrue(connect.call_args.kwargs['use_uid'])
+            self.assertTrue(connect.call_args.kwargs['ssl_context'].check_hostname)
+            self.assertEqual(connect.call_args.kwargs['ssl_context'].verify_mode, ssl.CERT_REQUIRED)
             smtp.assert_called_once()
-            inbox.search.assert_not_called()
-            inbox.fetch.assert_called_once_with(4, ['RFC822'])
+            inbox.fetch.assert_called_once_with(5, ['BODY.PEEK[]'])
+            inbox.idle_done.assert_called_once()
             smtp.return_value.sendmail.assert_called_once()
             inbox.logout.assert_not_called()
             smtp.return_value.quit.assert_not_called()
@@ -245,17 +256,71 @@ class CredentialTest(unittest.TestCase):
             inbox.logout.assert_called_once()
             smtp.return_value.quit.assert_called_once()
 
+    def test_recovery_keeps_the_original_uid_boundary_for_each_recipient(self):
+        auth = self._mail_authenticator()
+        first, second = _inbox(), _inbox(next_uid=7)
+        first.idle_check.side_effect = imap.imaplib.IMAP4.abort('disconnected')
+        second.search.side_effect = [[2, 4, 5, 6], [2, 5, 6]]
+        recipients = {4: 'one@example.invalid', 5: 'two@example.invalid', 6: 'other@example.invalid'}
+
+        def fetch(uid, fields):
+            self.assertEqual(fields, ['BODY.PEEK[]'])
+            return {uid: {b'BODY[]': (
+                f'From: test@acme.invalid\r\nTo: {recipients[uid]}\r\n'
+                f'Message-ID: <{uid}@acme.invalid>\r\nSubject: ACME: test\r\n\r\n').encode()}}
+
+        second.fetch.side_effect = fetch
+        challenges = [mock.Mock(domain=recipients[uid]) for uid in (4, 5)]
+        for challenge in challenges:
+            challenge.challb.chall.from_addr = 'test@acme.invalid'
+        with mock.patch.object(imap.imapclient, 'IMAPClient', side_effect=[first, second]), \
+                mock.patch.object(imap, 'SMTP') as smtp, mock.patch.object(imap, 'display_util'), \
+                mock.patch.object(imap.castle.utils, 'ChallengeFromSubject', return_value=('answer', 'reply')):
+            auth.prepare()
+            self.assertEqual(auth.perform(challenges), ['answer', 'answer'])
+            auth.cleanup(challenges)
+        self.assertEqual([call.args[0] for call in smtp.return_value.sendmail.call_args_list],
+                         [recipients[4], recipients[5]])
+        self.assertEqual([call.args[0] for call in second.add_flags.call_args_list], [4, 4, 5, 5])
+        for call in second.search.call_args_list:
+            self.assertIn('3:*', call.args[0])
+
+    def test_replaced_inbox_cannot_reuse_the_old_uid_boundary(self):
+        auth = self._mail_authenticator()
+        first, second = _inbox(), _inbox(next_uid=30, validity=10)
+        first.idle_check.side_effect = imap.imaplib.IMAP4.abort('disconnected')
+        challenge = mock.Mock(domain='offline@example.invalid')
+        with mock.patch.object(imap.imapclient, 'IMAPClient', side_effect=[first, second]), \
+                mock.patch.object(imap, 'SMTP') as smtp, mock.patch.object(imap, 'display_util'):
+            auth.prepare()
+            with self.assertRaisesRegex(imap.errors.AuthorizationError, 'INBOX'):
+                auth.perform([challenge])
+            auth.cleanup([challenge])
+        second.search.assert_not_called()
+        smtp.return_value.sendmail.assert_not_called()
+
+    def test_only_historical_mail_times_out_without_a_response(self):
+        auth = self._mail_authenticator()
+        inbox = _inbox()
+        inbox.search.return_value = [2]
+        with mock.patch.object(imap.imapclient, 'IMAPClient', return_value=inbox), \
+                mock.patch.object(imap, 'SMTP') as smtp, mock.patch.object(imap, 'display_util'), \
+                mock.patch.object(imap, 'time') as clock:
+            clock.monotonic.side_effect = [0, 1, 61]
+            auth.prepare()
+            with self.assertRaisesRegex(imap.errors.AuthorizationError, 'Timed out'):
+                auth.perform([mock.Mock(domain='offline@example.invalid')])
+            auth.cleanup([])
+        inbox.fetch.assert_not_called()
+        inbox.add_flags.assert_not_called()
+        smtp.return_value.sendmail.assert_not_called()
+
     def test_imap_reconnects_only_after_a_drop_or_cleanup(self):
-        with credentials.for_request(self.args, self.renewal_dir) as reference:
-            auth = imap.Authenticator(self.restore(self.save_params(reference)), 'castle-imap')
-        first, second, third = (mock.MagicMock() for _ in range(3))
-        for inbox in (first, second, third):
-            inbox.capabilities.return_value = [b'IDLE']
-            inbox.search.return_value = []
+        auth = self._mail_authenticator()
+        first, second, third = _inbox(), _inbox(), _inbox()
         first.idle_check.side_effect = imap.imaplib.IMAP4.abort('disconnected')
         second.idle_check.side_effect = ssl.SSLEOFError('another disconnect')
         challenge = mock.Mock(domain='offline@example.invalid')
-        challenge.challb.response_and_validation.return_value = ('initial', None)
         with mock.patch.object(imap.imapclient, 'IMAPClient',
                                side_effect=[first, second, ssl.SSLEOFError('private diagnostic'), third]) as connect, \
                 mock.patch.object(imap, 'SMTP') as smtp, mock.patch.object(imap, 'display_util'):
@@ -265,7 +330,7 @@ class CredentialTest(unittest.TestCase):
             self.assertNotIn('private diagnostic', str(caught.exception))
             first.idle_check.assert_called_once()
             second.idle_check.assert_called_once()
-            second.search.assert_called_once_with(['UNSEEN', 'SUBJECT', 'ACME: '])
+            self.assertIn('3:*', second.search.call_args.args[0])
             self.assertEqual(connect.call_count, 3)
             smtp.assert_called_once()
             auth.cleanup([challenge])
@@ -322,9 +387,8 @@ class CredentialTest(unittest.TestCase):
         self.assertNotIn('secret', self.path.read_text())
         params = configobj.ConfigObj(str(self.path), encoding='utf-8')['renewalparams']
         auth = imap.Authenticator(self.restore(params), 'castle-imap')
-        with mock.patch.object(imap.imapclient, 'IMAPClient') as conn, \
-                mock.patch.object(imap, 'SMTP') as smtp, mock.patch.object(auth, '_Authenticator__idle'):
-            conn.return_value.capabilities.return_value = [b'IDLE']
+        with mock.patch.object(imap.imapclient, 'IMAPClient', return_value=_inbox()) as conn, \
+                mock.patch.object(imap, 'SMTP') as smtp:
             auth.prepare()
             smtp.return_value.login.assert_called_once_with('mail-login', ' secret% ')
         with self.assertRaises(credentials.CredentialError):
