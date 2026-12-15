@@ -56,7 +56,7 @@ setup(
         'Topic :: Utilities',
     ],
     install_requires=INSTALL_REQUIRES,
-    extras_require={'desktop': ['pywebview']},
+    extras_require={'desktop': ['pywebview'], 'tray': ['pystray', 'Pillow']},
     include_package_data=True,
     package_data={'certbot_castle.gui': ['static/*']},
     entry_points={

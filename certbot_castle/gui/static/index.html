@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ACME Email S/MIME</title>
+<link rel="icon" href="/static/icon.png">
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
@@ -24,7 +25,10 @@
     <a class="nav-link" href="#certificates" data-view="certificates">Certificates</a>
     <a class="nav-link" href="#request" data-view="request">Request a certificate</a>
     <a class="nav-link" href="#activity" data-view="activity">Activity<span id="activity-dot" class="dot" hidden></span></a>
+    <a class="nav-link" href="#folder" data-view="folder">Certificate folder</a>
     <div class="rail-foot">
+      <button type="button" class="btn rail-stop" id="stop-app">Stop ACME Email</button>
+      <p class="form-error" id="stop-error" role="alert" hidden></p>
       <p>Keys and passwords stay on this computer.</p>
       <p>Stored in <span id="config-dir" class="path"></span></p>
       <p id="version"></p>
@@ -149,6 +153,36 @@
       <p id="job-status" class="job-status" role="status"></p>
       <ol id="job-events" class="events"></ol>
       <p id="job-empty" class="empty">Nothing has run yet. Requests, renewals and revocations show their progress here.</p>
+    </section>
+
+    <section id="view-folder" class="view" hidden>
+      <header class="view-head"><h1>Certificate folder</h1></header>
+      <p>Your certificates, private keys and ACME account are stored in:</p>
+      <p class="folder-current" id="folder-current"></p>
+      <form id="folder-form" class="form" novalidate>
+        <fieldset>
+          <legend>Use another folder</legend>
+          <p class="hint" id="folder-hint">Choose a private folder that is backed up, outside the program folder. A folder that does not exist yet is created.</p>
+          <label for="folder-path">New folder</label>
+          <div class="folder-pick">
+            <input id="folder-path" name="path" autocomplete="off" spellcheck="false" aria-describedby="folder-hint">
+            <button type="button" class="btn" id="folder-browse" hidden>Browse…</button>
+          </div>
+          <label class="check"><input type="checkbox" name="copy" checked aria-describedby="folder-copy-hint"> Copy my certificates and ACME account to the new folder</label>
+          <p class="hint" id="folder-copy-hint">Untick this to use certificates that are already in the new folder. Your current folder is left as it is. Once you have checked the new one, delete the old folder yourself. It still holds copies of your private keys.</p>
+          <p class="note warn" id="folder-temporary" hidden>You started ACME Email by hand, so it uses the new folder only until it stops. To keep using it, start it with -c and the new folder.</p>
+        </fieldset>
+        <p class="form-error" id="folder-error" role="alert" hidden></p>
+        <p class="folder-done" id="folder-done" role="status"></p>
+        <div class="form-actions">
+          <button type="submit" class="btn primary">Use this folder</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="view-stopped" class="view" hidden tabindex="-1" aria-labelledby="stopped-title">
+      <h1 id="stopped-title">ACME Email has stopped</h1>
+      <p>Start it again from the ACME Email shortcut or launcher. You can close this tab.</p>
     </section>
   </main>
 </div>

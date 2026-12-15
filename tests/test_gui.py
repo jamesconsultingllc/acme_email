@@ -3,10 +3,12 @@ import http.client
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import urllib.parse
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -23,7 +25,7 @@ WORKER = [sys.executable, '-c',
           'import sys; sys.path[:0] = [%r, %r]; import cli; assert cli.__file__.startswith(%r); '
           'from certbot_castle.gui import worker; worker.main(cli)' % (FAKE_CLI, ROOT, FAKE_CLI)]
 
-from certbot_castle.gui import certs  # noqa: E402
+from certbot_castle.gui import certs, folders, instance  # noqa: E402
 from certbot_castle.gui.jobs import JobError, build_job  # noqa: E402
 from certbot_castle.gui.server import COOKIE, App  # noqa: E402
 
@@ -87,11 +89,13 @@ class GuiTest(unittest.TestCase):
 
     def test_access_is_restricted(self):
         self.assertEqual(self.call('GET', '/api/state', cookie=False)[0].status, 403)
-        self.assertEqual(self.call('GET', '/?token=wrong', cookie=False)[0].status, 403)
-        response, _ = self.call('GET', '/?token=%s' % self.app.token, cookie=False)
+        self.assertEqual(self.call('GET', '/signin/wrong', cookie=False)[0].status, 403)
+        response, _ = self.call('GET', '/signin/%s' % self.app.token, cookie=False)
         self.assertEqual(response.status, 303)
         self.assertIn(self.app.token, response.getheader('Set-Cookie'))
         self.assertEqual(self.call('GET', '/api/state')[0].status, 200)
+        response, _ = self.call('GET', '/static/icon.png')
+        self.assertEqual((response.status, response.getheader('Content-Type')), (200, 'image/png'))
         self.assertEqual(self.call('GET', '/api/state', headers={'Host': 'evil.example'})[0].status, 403)
         self.assertEqual(self.call('POST', '/api/jobs', {}, headers={'X-ACME-Email': '0'})[0].status, 403)
         self.assertEqual(self.call('POST', '/api/jobs', {}, headers={'Origin': 'http://evil.example'})[0].status, 403)
@@ -109,6 +113,243 @@ class GuiTest(unittest.TestCase):
         response, data = self.call('GET', '/api/certificates/me_example.com/pfx')
         self.assertEqual((response.status, data), (200, b'pfx-bytes'))
         self.assertEqual(self.call('GET', '/api/certificates/..%2F..%2Fetc/pfx')[0].status, 404)
+        response, data = self.call('GET', '/api/certificates/me_example.com/cer')
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.getheader('Content-Type'), 'application/pkix-cert')
+        self.assertEqual(x509.load_der_x509_certificate(data).subject.rfc4514_string(),
+                         'CN=me@example.com')
+        self.assertNotIn(b'PRIVATE KEY', data)
+        self.assertEqual(self.call('GET', '/api/certificates/nobody/cer')[0].status, 404)
+
+    def test_gui_writes_sign_in_link_for_launchers(self):
+        url_file = os.path.join(self.dir, 'url.txt')
+        log_file = os.path.join(self.dir, 'logs', 'gui.log')
+        command = [sys.executable, os.path.join(ROOT, 'gui.py'), '-c', self.dir, '-w',
+                   os.path.join(self.dir, 'work'), '-l', os.path.join(self.dir, 'logs'),
+                   '--no-open', '--url-file', url_file, '--log-file', log_file]
+        proc = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        for _ in range(200):
+            if os.path.exists(url_file):
+                break
+            time.sleep(0.05)
+        with open(url_file, encoding='utf-8') as f:
+            url = f.read()
+        self.assertRegex(url, r'^http://127\.0\.0\.1:\d+/signin/[A-Za-z0-9_-]+$')
+        parts = urllib.parse.urlsplit(url)
+        token = parts.path.rsplit('/', 1)[1]
+        with open(log_file, encoding='utf-8') as f:
+            log = f.read()
+        self.assertIn('running at http://127.0.0.1:%d/' % parts.port, log)
+        self.assertNotIn(token, log)
+
+        # A second interface must not take over the link file.
+        second = subprocess.run(command, capture_output=True, timeout=60, check=False)
+        self.assertEqual(second.returncode, 3)
+        with open(url_file, encoding='utf-8') as f:
+            self.assertEqual(f.read(), url)
+        self.assertEqual(instance.read_running(url_file), url)
+
+        def call(method, path, headers=None):
+            conn = http.client.HTTPConnection('127.0.0.1', parts.port, timeout=10)
+            conn.request(method, path, '{}' if method == 'POST' else None, headers or {})
+            response = conn.getresponse()
+            response.read()
+            conn.close()
+            return response
+
+        signin = call('GET', parts.path)
+        self.assertEqual(signin.status, 303)
+        self.assertEqual(call('POST', '/api/stop', {'X-ACME-Email': '1'}).status, 403)
+        launcher_stop = subprocess.run(
+            [sys.executable, '-m', 'certbot_castle.gui.instance', 'stop', url_file],
+            cwd=ROOT, capture_output=True, timeout=60, check=False)
+        self.assertEqual(launcher_stop.returncode, instance.STOPPED)
+        self.assertEqual(proc.wait(timeout=15), 0)
+        self.assertFalse(os.path.exists(url_file))
+        self.assertIsNone(instance.read_running(url_file))
+
+    def test_launchers_recognise_only_this_interface(self):
+        nonce = '0123456789abcdef0123456789abcdef'
+        response, data = self.call('GET', '/api/hello/' + nonce, cookie=False)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(json.loads(data)['proof'], instance.proof(self.app.token, nonce))
+        self.assertNotIn(self.app.token.encode(), data)
+        self.assertEqual(self.call('GET', '/api/hello/../state', cookie=False)[0].status, 400)
+        self.assertEqual(self.call('GET', '/api/hello/' + nonce, cookie=False,
+                                   headers={'Host': 'evil.example'})[0].status, 403)
+        url_file = os.path.join(self.dir, 'url.txt')
+        with open(url_file, 'w', encoding='utf-8') as f:
+            f.write(self.app.entry_url)
+        self.assertEqual(instance.read_running(url_file), self.app.entry_url)
+        # Any other server on that port, here one that does not know the secret, is ignored.
+        with open(url_file, 'w', encoding='utf-8') as f:
+            f.write('%ssignin/%s' % (self.app.url, 'x' * 43))
+        self.assertIsNone(instance.read_running(url_file))
+        self.assertEqual(instance.stop(url_file), instance.STOPPED)
+        self.assertFalse(self.app.stopping.is_set())
+        # Something that holds the lock but cannot be verified is never reported as stopped.
+        held = instance.lock(url_file)
+        self.assertIsNotNone(held)
+        self.assertEqual(instance.stop(url_file, timeout=0), instance.NOT_STOPPED)
+        held.close()
+        self.assertEqual(instance.stop(url_file), instance.STOPPED)
+
+    def test_change_folder_copies_certificates(self):
+        make_lineage(self.dir, 'me_example.com', 'me@example.com')
+        conf = os.path.join(self.dir, 'renewal', 'me_example.com.conf')
+        with open(conf, encoding='utf-8') as f:
+            params = f.read()
+        with open(conf, 'w', encoding='utf-8') as f:
+            f.write('cert = %s\narchive_dir = %s\n%sconfig_dir = %s\nwork_dir = %s\n' % (
+                os.path.join(self.dir, 'live', 'me_example.com', 'cert.pem'),
+                os.path.join(self.dir, 'archive', 'me_example.com'), params, self.dir,
+                os.path.join(self.dir, 'work')))
+        try:
+            os.symlink('cert.pem', os.path.join(self.dir, 'live', 'me_example.com', 'link.pem'))
+            # An absolute link must end up pointing into the copy, not at the old folder.
+            os.symlink(os.path.join(self.dir, 'live', 'me_example.com', 'privkey.pem'),
+                       os.path.join(self.dir, 'live', 'me_example.com', 'absolute.pem'))
+            linked = True
+        except OSError:
+            linked = False  # Windows without administrator rights or developer mode
+        elsewhere = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, elsewhere, True)
+        new = os.path.realpath(os.path.join(elsewhere, 'certs'))
+        self.app.folder_setting = os.path.join(elsewhere, 'storage-dir')
+
+        response, data = self.call('POST', '/api/folder', dict(path=new, copy=True))
+        self.assertEqual(response.status, 200, data)
+        self.assertEqual(json.loads(data), dict(config_dir=new, copied=True))
+        self.assertEqual(json.loads(self.call('GET', '/api/state')[1])['config_dir'], new)
+        self.assertEqual(self.app.jobs.dirs['work_dir'], os.path.join(new, 'work'))
+        listed = json.loads(self.call('GET', '/api/certificates')[1])['certificates']
+        self.assertEqual(listed[0]['emails'], ['me@example.com'])
+        self.assertEqual(self.call('GET', '/api/certificates/me_example.com/pfx')[1], b'pfx-bytes')
+        with open(os.path.join(new, 'renewal', 'me_example.com.conf'), encoding='utf-8') as f:
+            rewritten = f.read()
+        self.assertNotIn(self.dir, rewritten)
+        self.assertIn('config_dir = %s' % new, rewritten)
+        self.assertIn('work_dir = %s' % os.path.join(new, 'work'), rewritten)
+        self.assertIn('cert = %s' % os.path.join(new, 'live', 'me_example.com', 'cert.pem'), rewritten)
+        if linked:
+            live = os.path.join(new, 'live', 'me_example.com')
+            self.assertEqual(os.readlink(os.path.join(live, 'link.pem')), 'cert.pem')
+            self.assertEqual(os.readlink(os.path.join(live, 'absolute.pem')), 'privkey.pem')
+        self.assertEqual([n for n in os.listdir(new) if n.startswith('.acme-email-copy')], [])
+        with open(self.app.folder_setting, encoding='utf-8') as f:
+            self.assertEqual(f.read(), new + '\n')
+        self.assertTrue(os.path.isfile(os.path.join(self.dir, 'live', 'me_example.com', 'cert.pem')))
+
+        # Back to the original folder, which already holds the certificates: no copy.
+        response, data = self.call('POST', '/api/folder', dict(path=self.dir, copy=True))
+        self.assertEqual(response.status, 400)
+        self.assertIn('already holds certificates', json.loads(data)['error'])
+        response, data = self.call('POST', '/api/folder', dict(path=self.dir, copy=False))
+        self.assertEqual(response.status, 200, data)
+
+    def test_copy_through_a_link_rewrites_real_paths(self):
+        real, alias, new = (os.path.join(self.dir, name) for name in ('real', 'alias', 'new'))
+        os.makedirs(real)
+        try:
+            os.symlink(real, alias, target_is_directory=True)
+        except OSError:
+            if os.name != 'nt':
+                raise
+            import _winapi  # a junction needs no special rights
+            _winapi.CreateJunction(real, alias)
+        make_lineage(real, 'me_example.com', 'me@example.com')
+        # certbot wrote the real path; the interface was then opened through the link.
+        with open(os.path.join(real, 'renewal', 'me_example.com.conf'), 'a', encoding='utf-8') as f:
+            f.write('archive_dir = %s\n' % os.path.join(os.path.realpath(real), 'archive', 'me_example.com'))
+
+        def dirs(base):
+            return dict(config_dir=base, work_dir=os.path.join(base, 'work'),
+                        logs_dir=os.path.join(base, 'logs'))
+        folders.prepare(dirs(alias), dirs(new), True)
+        shutil.rmtree(real)
+        with open(os.path.join(new, 'renewal', 'me_example.com.conf'), encoding='utf-8') as f:
+            self.assertIn('archive_dir = %s' % os.path.join(new, 'archive', 'me_example.com'), f.read())
+
+    def test_change_folder_is_undone_when_it_fails(self):
+        make_lineage(self.dir, 'me_example.com', 'me@example.com')
+        elsewhere = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, elsewhere, True)
+        self.app.folder_setting = os.path.join(elsewhere, 'storage-dir')
+        with open(self.app.folder_setting, 'w', encoding='utf-8') as f:
+            f.write(self.dir + '\n')
+        new = os.path.join(elsewhere, 'certs')
+
+        def broken_log(old, new_dirs):
+            raise OSError('the log cannot be moved')
+        self.app.on_folder_change = broken_log
+        response, data = self.call('POST', '/api/folder', dict(path=new, copy=True))
+        self.assertEqual(response.status, 400)
+        self.assertIn('the log cannot be moved', json.loads(data)['error'])
+        self.assertEqual(self.app.config_dir, self.dir)
+        self.assertEqual(self.app.jobs.dirs['config_dir'], self.dir)
+        self.assertFalse(os.path.exists(new))
+        with open(self.app.folder_setting, encoding='utf-8') as f:
+            self.assertEqual(f.read(), self.dir + '\n')
+
+        # Links that lead out of the certificates are refused before anything is copied.
+        outside = os.path.join(elsewhere, 'outside.pem')
+        with open(outside, 'w', encoding='utf-8') as f:
+            f.write('x')
+        try:
+            os.symlink(outside, os.path.join(self.dir, 'live', 'me_example.com', 'outside.pem'))
+        except OSError:
+            return  # Windows without administrator rights or developer mode
+        self.app.on_folder_change = None
+        response, data = self.call('POST', '/api/folder', dict(path=new, copy=True))
+        self.assertEqual(response.status, 400)
+        self.assertIn('outside your certificates', json.loads(data)['error'])
+        self.assertFalse(os.path.exists(new))
+
+    def test_change_folder_validation(self):
+        a_file = os.path.join(self.dir, 'file.txt')
+        with open(a_file, 'w', encoding='utf-8') as f:
+            f.write('x')
+        for path, copy, error in (
+                ('', True, 'Enter the folder'),
+                ('relative', True, 'full path'),
+                (self.dir, True, 'already the certificate folder'),
+                (os.path.join(self.dir, 'sub'), True, 'neither inside'),
+                (os.path.dirname(self.dir), True, 'neither inside'),
+                (a_file, True, 'is a file'),
+                (os.path.join(ROOT, 'certs'), True, 'program folder'),
+                (os.path.abspath(os.sep), True, 'whole drive'),
+                (os.path.join(tempfile.gettempdir(), 'x'), 'yes', 'Malformed')):
+            response, data = self.call('POST', '/api/folder', dict(path=path, copy=copy))
+            self.assertEqual(response.status, 400, path)
+            self.assertIn(error, json.loads(data)['error'], path)
+        self.assertEqual(json.loads(self.call('GET', '/api/state')[1])['config_dir'], self.dir)
+
+        elsewhere = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, elsewhere, True)
+        body = dict(command='cert', emails=['me@example.com'], agree_tos=True, passphrase='x')
+        job_id = json.loads(self.call('POST', '/api/jobs', body)[1])['id']
+        self.wait(job_id, lambda s: s['pending_prompt'])
+        response, data = self.call('POST', '/api/folder', dict(path=elsewhere, copy=False))
+        self.assertEqual(response.status, 400)
+        self.assertIn('still running', json.loads(data)['error'])
+        # The launchers' stop is refused while a job runs, and the job keeps running.
+        response, data = self.call('POST', '/api/stop', dict(idle_only=True))
+        self.assertEqual(response.status, 409)
+        self.assertFalse(self.app.stopping.is_set())
+        self.call('POST', '/api/jobs/%s/cancel' % job_id, {})
+        self.wait(job_id, lambda s: s['status'] != 'running')
+        self.assertEqual(self.call('POST', '/api/folder', dict(path=elsewhere, copy=False))[0].status, 200)
+
+        # Once stopping, nothing new starts.
+        self.assertEqual(self.call('POST', '/api/stop', dict(idle_only=True))[0].status, 200)
+        self.assertTrue(self.app.stopping.is_set())
+        response, data = self.call('POST', '/api/jobs', body)
+        self.assertEqual(response.status, 400)
+        self.assertIn('stopping', json.loads(data)['error'])
+        response, data = self.call('POST', '/api/folder', dict(path=self.dir, copy=False))
+        self.assertIn('stopping', json.loads(data)['error'])
 
     def test_request_validation(self):
         ok = dict(command='cert', emails=['me@example.com'], agree_tos=True, passphrase='x')

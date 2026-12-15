@@ -24,22 +24,87 @@ pip3 install .
 These commands will install all necessary dependencies and required packages. Once the virtual environment is activated, you can proceed to use the client `cli.py`.
 
 ## Graphical interface
-If you prefer not to use the command line, `gui.py` offers the same operations (request, renew and revoke) in a window:
+If you prefer not to use the command line, `gui.py` offers the same operations (request, renew and revoke) in your browser.
+
+### Start it with a double-click
+The launchers set everything up, run the interface in the background and open it in your browser, already signed in:
+
+- **Windows:** double-click `launch-gui.bat`. Windows asks for administrator approval, because certbot only runs with administrator rights on Windows. Only the background interface runs as administrator, not your browser.
+- **macOS:** double-click `launch-gui.command` in Finder.
+- **Linux:** run `bash launch-gui.sh` from a terminal.
+
+On Windows, the code that runs as administrator comes from this checkout and from the launcher's Python environment. Keep the checkout in a folder that only you can change, such as one inside your user folder. Anyone who can change the files in it can run their own code as administrator the next time you approve the launcher.
+
+While it runs, an icon in the notification area (Windows), the menu bar (macOS) or the system tray (Linux) opens the interface again or stops it. The **Stop ACME Email** button at the bottom of the page's menu stops it too. Use that button on desktops without a system tray, such as GNOME, which shows tray icons only with an add-on such as the AppIndicator extension. Starting the launcher again while the interface runs just opens it.
+
+### Pin it to the taskbar or Dock
+The first run also adds an entry with its own icon, so you need not find the launcher file again:
+
+- **Windows:** "ACME Email S-MIME" in the Start menu. Right-click it to pin it to Start or the taskbar.
+- **macOS:** "ACME Email S-MIME" in the Applications folder inside your home folder. Drag it to the Dock to keep it there.
+- **Linux:** "ACME Email S/MIME" in the applications menu. Add it to your favourites or panel from there.
+
+The launchers update the entry each time they run, so it keeps pointing at this checkout. If you move the checkout, run the launcher from its new place once.
+
+### Choose the certificate folder
+The first time, a folder dialog asks where to keep your certificates and private keys. On Linux without `zenity` or `kdialog`, the terminal asks instead. Pick a private folder that is backed up. The launcher refuses folders inside this checkout, so that keys cannot be committed by accident. It also refuses its own settings folder.
+
+The launcher remembers the folder and asks again only if the folder disappears.
+
+### Change the certificate folder
+Open **Certificate folder** in the interface's menu. It shows where your certificates are stored. Type the path of another folder, or choose **Browse** where a folder dialog is available, then choose **Use this folder**:
+
+- With **Copy my certificates and ACME account to the new folder** ticked, the interface copies them, including renewal settings. It then switches to the new folder straight away. The new folder must not already hold certificates. The copy does not depend on the old folder; copying is refused if your certificates link to files outside it. Your current folder is left as it is. Once you have checked the new one, delete the old folder yourself. It still holds copies of your private keys.
+- With it unticked, the interface switches to the certificates that are already in that folder.
+
+The launcher uses the new folder from then on. Folder changes are refused while a request, renewal or revocation runs.
+
+You can also choose the folder again from the launcher. Stop the interface first, then run:
+
+- **Windows:** `launch-gui.bat -ChooseFolder`
+- **macOS:** `./launch-gui.command --choose-folder`
+- **Linux:** `bash launch-gui.sh --choose-folder`
+
+This only changes which folder is used; it does not copy anything.
+
+### The private Python environment
+The launchers need Python 3.10 or newer. On Debian and Ubuntu, also install `python3-venv`. The launchers create a private Python environment and install this checkout into it, in:
+
+- **Windows:** `%LOCALAPPDATA%\acme-email`
+- **macOS:** `~/Library/Application Support/acme-email`
+- **Linux:** `~/.local/share/acme-email`
+
+They reinstall only when the dependencies change. The background interface writes its messages to `logs/gui.log` in your certificate folder. The secret sign-in link is never written to that log.
+
+### Uninstall
+Run the launcher with the uninstall option:
+
+- **Windows:** `launch-gui.bat -Uninstall`
+- **macOS:** `./launch-gui.command --uninstall`
+- **Linux:** `bash launch-gui.sh --uninstall`
+
+After you confirm, it stops the interface and removes the Start menu entry, Applications entry or menu entry, the remembered folder setting and the private Python environment. Your certificate folder and this checkout are kept. Delete them yourself if you no longer need them, after backing up your `.pfx` files.
+
+Nothing is removed while a request, renewal or revocation runs. Nothing is removed either if the settings folder holds private keys or your certificate folder, even through a link.
+
+### Start it by hand
 
 ```bash
 pip3 install ".[desktop]"   # optional: adds pywebview for a native desktop window
 python3 gui.py
 ```
 
-Without `pywebview`, or with `--browser`, the interface opens in your default browser instead. It shows the certificates stored in the configuration directory with their expiry, lets you download the PKCS12 (`.pfx`) container, and guides you through the challenge for the interactive, IMAP, Thunderbird and Outlook authenticators.
+On Windows, run these from a PowerShell or Command Prompt opened with **Run as administrator**, for the same certbot reason.
+
+Without `pywebview`, or with `--browser`, the interface opens in your default browser instead. It shows the certificates stored in the configuration directory with their expiry. You can download the PKCS12 (`.pfx`) container and the public certificate (`.cer`). It guides you through the challenge for the interactive, IMAP, Thunderbird and Outlook authenticators. The `.pfx` contains your private key, so keep it to yourself. The `.cer` contains only the certificate: send it to people who want to send you encrypted email, or import it into their contact entry.
 
 ```plaintext
-usage: gui.py [-h] [-c CONFIG_DIR] [-w WORK_DIR] [-l LOGS_DIR] [--port PORT] [--browser] [--no-open]
+usage: gui.py [-h] [-c CONFIG_DIR] [-w WORK_DIR] [-l LOGS_DIR] [--port PORT] [--browser] [--no-open] [--tray] [--url-file URL_FILE] [--folder-setting FOLDER_SETTING] [--log-file LOG_FILE]
 ```
 
-`gui.py` uses the same directories as `cli.py` (the current directory by default), so certificates obtained with either one appear in both. Run it from the source checkout, next to `cli.py`.
+`--tray` runs it in the background with the icon described above; it needs `pip3 install ".[tray]"`. `gui.py` uses the same directories as `cli.py` (the current directory by default), so certificates obtained with either one appear in both. Run it from the source checkout, next to `cli.py`. When you start it by hand, a folder chosen under **Certificate folder** applies only until it stops; next time, pass the new folder with `-c`.
 
-The interface is served only on `127.0.0.1` and is reachable only through the one-time link printed at start-up. It runs the same code as `cli.py` on your computer: private keys, passphrases and mailbox passwords are never sent anywhere other than the mail and ACME servers you configure.
+The interface is served only on `127.0.0.1` and is reachable only through the secret sign-in link, which changes every time it starts. When you start it by hand it prints the link; the launchers pass it to your browser. It runs the same code as `cli.py` on your computer: private keys, passphrases and mailbox passwords are never sent anywhere other than the mail and ACME servers you configure.
 
 ## How to use it
 The ACME Email S/MIME client, implemented in `cli.py`, utilizes the Certbot framework for managing ACME protocols. Although the official software lacks support for S/MIME certification, we've devised a workaround by bypassing certain procedures, primarily the Certificate Signature Request (CSR), to adhere to standard specifications.

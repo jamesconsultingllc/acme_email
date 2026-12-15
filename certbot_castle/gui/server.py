@@ -1,9 +1,10 @@
 """Loopback HTTP server behind the ACME Email S/MIME interface.
 
 Only this machine can reach it: the socket is bound to 127.0.0.1, every
-request must carry the session cookie handed out through the one-time link,
+request must carry the session cookie handed out through the sign-in link,
 the Host header must name the loopback address (DNS rebinding), and writes
-need a custom header that browsers will not send cross-site.
+need a custom header that browsers will not send cross-site. The one
+exception is the launchers' challenge, which reveals nothing about the secret.
 """
 
 import hmac
@@ -18,29 +19,46 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from certbot_castle import __version__
-from certbot_castle.gui import certs
+from certbot_castle.gui import certs, folders, instance
+from certbot_castle.gui.instance import COOKIE
 from certbot_castle.gui.jobs import JobError, JobManager, build_job
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static')
+PROGRAM_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 STATIC = {
     '/': ('index.html', 'text/html; charset=utf-8'),
     '/static/app.css': ('app.css', 'text/css; charset=utf-8'),
     '/static/app.js': ('app.js', 'application/javascript; charset=utf-8'),
+    '/static/icon.png': ('icon.png', 'image/png'),
 }
-COOKIE = 'acme_email_session'
+SIGNIN = '/signin/'
+HELLO = '/api/hello/'
 MAX_BODY = 1 << 20
 
 
 class App:
     def __init__(self, config_dir=None, work_dir=None, logs_dir=None, port=0,
-                 worker_cmd=None):
+                 worker_cmd=None, folder_setting=None, on_folder_change=None):
         base = os.getcwd()
         self.config_dir = os.path.abspath(config_dir or base)
         self.dirs = dict(
             config_dir=self.config_dir,
             work_dir=os.path.abspath(work_dir or os.path.join(base, 'workdir')),
             logs_dir=os.path.abspath(logs_dir or os.path.join(base, 'logs')))
+        # A folder chosen in the page is written here, so the launcher uses it next time.
+        self.folder_setting = folder_setting
+        self.on_folder_change = on_folder_change
+        self.protected = [(PROGRAM_DIR, 'Choose a folder outside the program folder, so private '
+                                        'keys can never be committed by accident.')]
+        if folder_setting:
+            settings = os.path.dirname(os.path.abspath(folder_setting))
+            self.protected.append((settings, 'Choose a folder outside %s; the launcher keeps its '
+                                             'own files there.' % settings))
+        if os.environ.get('SystemRoot'):
+            self.protected.append((os.environ['SystemRoot'], 'Choose a folder outside the Windows folder.'))
+        self.folder_lock = threading.Lock()
         self.token = secrets.token_urlsafe(32)
+        self.stopping = threading.Event()  # set when the user asks the interface to stop
         self.jobs = JobManager(self.dirs, worker_cmd=worker_cmd)
         self.httpd = ThreadingHTTPServer(('127.0.0.1', port), _make_handler(self))
         self.httpd.daemon_threads = True
@@ -52,8 +70,9 @@ class App:
 
     @property
     def entry_url(self):
-        """One-time link that signs the browser in."""
-        return '%s?token=%s' % (self.url, self.token)
+        """Link that signs the browser in. The token is in the path, not the
+        query, because Windows drops query strings when explorer.exe opens a link."""
+        return '%ssignin/%s' % (self.url, self.token)
 
     def serve_in_thread(self):
         thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -71,7 +90,64 @@ class App:
                     logs_dir=self.dirs['logs_dir'],
                     windows=sys.platform.startswith('win'),
                     platform=platform.system(),
+                    can_browse=folders.browse_command(self.config_dir) is not None,
+                    remembers_folder=bool(self.folder_setting),
                     job=current.summary() if current else None)
+
+    def change_folder(self, path, copy):
+        """Switch to another certificate folder, copying the current data there if asked."""
+        if not isinstance(copy, bool):
+            raise JobError('Malformed request.')
+        with self.folder_lock:
+            new = folders.check_new_folder(path, self.config_dir, self.protected)
+            self.jobs.while_idle(lambda: self._switch_folder(new, copy))
+        return dict(config_dir=new, copied=copy)
+
+    def start_job(self, payload):
+        # Under the folder lock, so a job never mixes paths from two folders.
+        with self.folder_lock:
+            command, args, title, on_success = build_job(payload, self.config_dir)
+            return self.jobs.start(command, args, title, on_success)
+
+    def _switch_folder(self, new, copy):
+        """Everything that can fail happens before the switch, and is undone when it does."""
+        old = dict(self.dirs)
+        new_dirs = dict(config_dir=new,
+                        work_dir=folders.rebase(old['work_dir'], old['config_dir'], new),
+                        logs_dir=folders.rebase(old['logs_dir'], old['config_dir'], new))
+        undo = folders.prepare(old, new_dirs, copy)
+        previous = _read_text(self.folder_setting)
+        try:
+            if self.folder_setting:
+                instance.write_private_file(self.folder_setting, new + '\n')
+            if self.on_folder_change:
+                self.on_folder_change(old, new_dirs)
+        except Exception as e:  # pylint: disable=broad-except
+            _restore_text(self.folder_setting, previous)
+            undo()
+            raise JobError('Could not switch to %s: %s' % (new, e))
+        self.dirs.update(new_dirs)  # shared with the job manager
+        self.config_dir = new
+
+
+def _read_text(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            return f.read()
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _restore_text(path, text):
+    if not path:
+        return
+    try:
+        if text is None:
+            os.remove(path)
+        else:
+            instance.write_private_file(path, text)
+    except OSError:
+        pass
 
 
 def _make_handler(app):
@@ -152,16 +228,21 @@ def _make_handler(app):
             url = urlsplit(self.path)
             path = url.path
 
-            if path == '/':
-                token = parse_qs(url.query).get('token', [''])[0]
-                if token:
-                    if not hmac.compare_digest(token, app.token):
-                        return self._send(403, b'This link is no longer valid.', 'text/plain')
-                    cookie = '%s=%s; Path=/; HttpOnly; SameSite=Strict' % (COOKIE, app.token)
-                    return self._send(303, headers=[('Location', '/'), ('Set-Cookie', cookie)])
+            if path.startswith(HELLO):
+                nonce = path[len(HELLO):]
+                if not instance.NONCE_RE.fullmatch(nonce):
+                    return self._error(400, 'Malformed request.')
+                return self._json(dict(proof=instance.proof(app.token, nonce)))
+            if path.startswith(SIGNIN):
+                token = path[len(SIGNIN):].encode('utf-8')
+                if not hmac.compare_digest(token, app.token.encode('ascii')):
+                    return self._send(403, b'This link is no longer valid.', 'text/plain')
+                cookie = '%s=%s; Path=/; HttpOnly; SameSite=Strict' % (COOKIE, app.token)
+                return self._send(303, headers=[('Location', '/'), ('Set-Cookie', cookie)])
             if not self._signed_in():
                 return self._send(
-                    403, b'Open the link printed when the interface started.', 'text/plain')
+                    403, b'Open ACME Email from its shortcut or launcher, or use the link printed '
+                         b'when it started.', 'text/plain')
 
             if path in STATIC:
                 name, content_type = STATIC[path]
@@ -175,6 +256,8 @@ def _make_handler(app):
             parts = [unquote(p) for p in path.split('/')[1:]]
             if len(parts) == 4 and parts[:2] == ['api', 'certificates'] and parts[3] == 'pfx':
                 return self._download_pfx(parts[2])
+            if len(parts) == 4 and parts[:2] == ['api', 'certificates'] and parts[3] == 'cer':
+                return self._download_cer(parts[2])
             if len(parts) == 3 and parts[:2] == ['api', 'jobs']:
                 job = app.jobs.get(parts[2])
                 if not job:
@@ -196,6 +279,15 @@ def _make_handler(app):
             self._send(200, data, 'application/x-pkcs12', headers=[
                 ('Content-Disposition', "attachment; filename*=UTF-8''%s" % filename)])
 
+        def _download_cer(self, name):
+            # Re-encoded from the parsed certificate, so only public data can leave.
+            data = certs.public_certificate_der(app.config_dir, name)
+            if data is None:
+                return self._error(404, 'No such certificate.')
+            filename = quote('%s.cer' % name)
+            self._send(200, data, 'application/pkix-cert', headers=[
+                ('Content-Disposition', "attachment; filename*=UTF-8''%s" % filename)])
+
         def do_POST(self):  # pylint: disable=invalid-name
             raw = self._read_body()
             if not self._host_ok() or not self._signed_in():
@@ -209,10 +301,25 @@ def _make_handler(app):
             parts = urlsplit(self.path).path.split('/')[1:]
             try:
                 payload = self._parse(raw)
+                if parts == ['api', 'stop']:
+                    # The launchers stop only an idle interface, and nothing may start after.
+                    idle_only = payload.get('idle_only', False)
+                    if not isinstance(idle_only, bool):
+                        raise JobError('Malformed request.')
+                    if idle_only:
+                        try:
+                            app.jobs.close_if_idle()
+                        except JobError as e:
+                            return self._error(409, str(e))
+                    self._json(dict(ok=True))
+                    app.stopping.set()
+                    return None
+                if parts == ['api', 'folder']:
+                    return self._json(app.change_folder(payload.get('path'), payload.get('copy')))
+                if parts == ['api', 'folder', 'browse']:
+                    return self._json(dict(path=folders.browse(app.config_dir)))
                 if parts == ['api', 'jobs']:
-                    command, args, title, on_success = build_job(payload, app.config_dir)
-                    job = app.jobs.start(command, args, title, on_success)
-                    return self._json(job.summary(), 201)
+                    return self._json(app.start_job(payload).summary(), 201)
                 if len(parts) == 4 and parts[:2] == ['api', 'jobs']:
                     job = app.jobs.get(parts[2])
                     if not job:
