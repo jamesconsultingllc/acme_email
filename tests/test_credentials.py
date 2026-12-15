@@ -3,6 +3,7 @@
 import logging
 import os
 from pathlib import Path
+import ssl
 from types import SimpleNamespace
 import tempfile
 import unittest
@@ -214,6 +215,66 @@ class CredentialTest(unittest.TestCase):
             smtp.return_value.login.assert_called_once_with(self.args.login, self.args.smtp_password)
             self.assertNotIn('smtp-secret', str(caught.exception))
         self.backend.assert_not_called()
+
+    def test_challenge_uses_prepared_mail_connections_until_cleanup(self):
+        with credentials.for_request(self.args, self.renewal_dir) as reference:
+            auth = imap.Authenticator(self.restore(self.save_params(reference)), 'castle-imap')
+        inbox = mock.MagicMock()
+        inbox.capabilities.return_value = [b'IDLE']
+        inbox.search.return_value = [2]  # Unread before the order was created.
+        inbox.idle_check.return_value = [(3, b'FETCH', (b'FLAGS', ())), (4, b'EXISTS')]
+        inbox.fetch.return_value = {4: {b'RFC822': (
+            b'From: test@acme.invalid\r\nTo: offline@example.invalid\r\n'
+            b'Message-ID: <test@acme.invalid>\r\nSubject: ACME: test\r\n\r\n')}}
+        challenge = mock.Mock(domain='offline@example.invalid')
+        challenge.challb.response_and_validation.return_value = ('initial', None)
+        with mock.patch.object(imap.imapclient, 'IMAPClient',
+                               side_effect=[inbox, ssl.SSLEOFError('unexpected second handshake')]) as connect, \
+                mock.patch.object(imap, 'SMTP') as smtp, mock.patch.object(imap, 'display_util'), \
+                mock.patch.object(imap.castle.utils, 'ProcessEmailChallenge', return_value=('answer', 'reply')):
+            auth.prepare()
+            self.assertEqual(auth.perform([challenge]), ['answer'])
+            connect.assert_called_once()
+            smtp.assert_called_once()
+            inbox.search.assert_not_called()
+            inbox.fetch.assert_called_once_with(4, ['RFC822'])
+            smtp.return_value.sendmail.assert_called_once()
+            inbox.logout.assert_not_called()
+            smtp.return_value.quit.assert_not_called()
+            auth.cleanup([challenge])
+            inbox.logout.assert_called_once()
+            smtp.return_value.quit.assert_called_once()
+
+    def test_imap_reconnects_only_after_a_drop_or_cleanup(self):
+        with credentials.for_request(self.args, self.renewal_dir) as reference:
+            auth = imap.Authenticator(self.restore(self.save_params(reference)), 'castle-imap')
+        first, second, third = (mock.MagicMock() for _ in range(3))
+        for inbox in (first, second, third):
+            inbox.capabilities.return_value = [b'IDLE']
+            inbox.search.return_value = []
+        first.idle_check.side_effect = imap.imaplib.IMAP4.abort('disconnected')
+        second.idle_check.side_effect = ssl.SSLEOFError('another disconnect')
+        challenge = mock.Mock(domain='offline@example.invalid')
+        challenge.challb.response_and_validation.return_value = ('initial', None)
+        with mock.patch.object(imap.imapclient, 'IMAPClient',
+                               side_effect=[first, second, ssl.SSLEOFError('private diagnostic'), third]) as connect, \
+                mock.patch.object(imap, 'SMTP') as smtp, mock.patch.object(imap, 'display_util'):
+            auth.prepare()
+            with self.assertRaisesRegex(imap.errors.AuthorizationError, 'IMAP.*TLS') as caught:
+                auth.perform([challenge])
+            self.assertNotIn('private diagnostic', str(caught.exception))
+            first.idle_check.assert_called_once()
+            second.idle_check.assert_called_once()
+            second.search.assert_called_once_with(['UNSEEN', 'SUBJECT', 'ACME: '])
+            self.assertEqual(connect.call_count, 3)
+            smtp.assert_called_once()
+            auth.cleanup([challenge])
+            smtp.return_value.quit.assert_called_once()
+            with mock.patch.object(auth, '_perform_emailreply00', return_value='answer'):
+                self.assertEqual(auth.perform([challenge]), ['answer'])
+            third.login.assert_called_once()
+            self.assertEqual(smtp.call_count, 2)
+            auth.cleanup([challenge])
 
     def test_dry_run_uses_memory_only_and_failed_request_rolls_back(self):
         self.args.dry_run = True

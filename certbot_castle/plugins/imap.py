@@ -40,23 +40,32 @@ class Authenticator(common.Plugin, interfaces.Authenticator, metaclass=abc.ABCMe
             self.imap.idle_done()
             self.__in_idle = False
 
-    def _connect_imap(self, context):
+    def _connect_imap(self, context, *, recovering=False):
         self.__pending_idle_responses = []
-        self.imap = imapclient.IMAPClient(
-            self.conf('host'),
-            port=self.conf('port'),
-            use_uid=False,
-            ssl=True if self.conf('ssl') else False,
-            ssl_context=context
-        )
+        try:
+            self.imap = imapclient.IMAPClient(
+                self.conf('host'),
+                port=self.conf('port'),
+                use_uid=False,
+                ssl=True if self.conf('ssl') else False,
+                ssl_context=context
+            )
+        except ssl.SSLEOFError:
+            raise errors.AuthorizationError(
+                'The IMAP server closed the TLS connection before sign-in. '
+                'Check the IMAP server, port and SSL setting, then try again.') from None
         try:
             self.imap.login(self._mail['login'], self._mail['password'])
         except (imapclient.exceptions.IMAPClientError, imaplib.IMAP4.error, OSError, ValueError):
             raise errors.AuthorizationError('IMAP sign-in failed. Check the mailbox credentials.') from None
         self.imap.select_folder('INBOX')
-        self.__pending_idle_responses.extend((message, b'EXISTS') for message in self.imap.search(['UNSEEN']))
         if b'IDLE' not in self.imap.capabilities():
             raise errors.AuthorizationError('IMAP server does not support IDLE. Cannot continue.')
+        # The initial connection precedes the ACME order. Only a reconnect can
+        # have missed the challenge while disconnected.
+        if recovering:
+            unread = self.imap.search(['UNSEEN', 'SUBJECT', 'ACME: '])
+            self.__pending_idle_responses.extend((message, b'EXISTS') for message in unread)
         self.__idle(True)
 
     def _connect_smtp(self, context):
@@ -84,6 +93,8 @@ class Authenticator(common.Plugin, interfaces.Authenticator, metaclass=abc.ABCMe
 
     def __init__(self, *args, **kwargs):
         super(Authenticator, self).__init__(*args, **kwargs)
+        self.imap = None
+        self.smtp = None
         self.__in_idle = False
         self.__pending_idle_responses = []
 
@@ -120,23 +131,10 @@ class Authenticator(common.Plugin, interfaces.Authenticator, metaclass=abc.ABCMe
         return [challenge.EmailReply00]
 
     def perform(self, achalls):  # pylint: disable=missing-function-docstring
-        # Start each challenge batch with fresh connections to avoid stale sessions
-        # across consecutive renewals in a single run.
-        try:
-            self.__idle(False)
-        except Exception:
-            pass
-        try:
-            self.imap.logout()
-        except Exception:
-            pass
-        try:
-            self.smtp.quit()
-        except Exception:
-            pass
-        self.__in_idle = False
-        self._connect_imap(self._imap_ssl_context)
-        self._connect_smtp(self._imap_ssl_context)
+        # Each lineage has its own plugin. Keep its prepared connections and
+        # queued notifications unless Certbot already cleaned up an earlier batch.
+        if self.imap is None or self.smtp is None:
+            self.prepare()
         return [self._perform_emailreply00(achall) for achall in achalls]
 
     def _perform_emailreply00(self, achall):
@@ -152,10 +150,13 @@ class Authenticator(common.Plugin, interfaces.Authenticator, metaclass=abc.ABCMe
                 idle_resp.extend(self.imap.idle_check(timeout=1))
             except (imaplib.IMAP4.abort, OSError):
                 logger.warning("IMAP IDLE connection dropped. Reconnecting...")
-                self.__in_idle = False
-                self._connect_imap(self._imap_ssl_context)
+                self._discard_imap()
+                self._connect_imap(self._imap_ssl_context, recovering=True)
                 continue
             for msg in idle_resp:
+                # Unsolicited FETCH updates can include a third item with flags.
+                if len(msg) != 2:
+                    continue
                 uid, state = msg
                 if state == b'EXISTS':
                     self.__idle(False)
@@ -196,13 +197,28 @@ class Authenticator(common.Plugin, interfaces.Authenticator, metaclass=abc.ABCMe
                 self.__idle(True) #no luck, we put the server in IDLE again
         return response
 
-    def cleanup(self, achalls):  # pylint: disable=missing-function-docstring
+    def _discard_imap(self):
         try:
-            self.__idle(False)
-            self.imap.logout()
-            self.smtp.quit()
-        except (imaplib.IMAP4.abort, OSError):
-            pass
+            self.imap.shutdown()
+        except OSError:
+            logger.debug("IMAP connection already closed.")
+        self.imap = None
+        self.__in_idle = False
+
+    def cleanup(self, achalls):  # pylint: disable=missing-function-docstring
+        if self.imap is not None:
+            try:
+                self.__idle(False)
+                self.imap.logout()
+            except (imaplib.IMAP4.error, OSError):
+                self._discard_imap()
+            self.imap = None
+        if self.smtp is not None:
+            try:
+                self.smtp.quit()
+            except OSError:
+                logger.debug("SMTP connection already closed.")
+            self.smtp = None
 
     def __idle(self,on):
         if (on == True):
