@@ -19,11 +19,24 @@ from certbot_castle.plugins import imap, installer
 from test_client import _self_signed
 
 
-def _inbox(next_uid=3, validity=9):
+def _inbox(next_uid=3, validity=9, messages=None):
     inbox = mock.MagicMock()
     inbox.capabilities.return_value = [b'IDLE']
     inbox.select_folder.return_value = {b'UIDNEXT': next_uid, b'UIDVALIDITY': validity}
     inbox.search.return_value = []
+    if messages is not None:
+        def fetch(ids, fields):
+            if fields == ['BODY.PEEK[HEADER.FIELDS (SUBJECT)]']:
+                return {uid: {b'BODY[HEADER.FIELDS (SUBJECT)]': b'Subject: ' + messages[uid][0] + b'\r\n\r\n'}
+                        for uid in ids}
+            if fields != ['BODY.PEEK[]']:
+                raise AssertionError('Unexpected FETCH')
+            subject, recipient = messages[ids]
+            return {ids: {b'BODY[]': (
+                f'From: test@acme.invalid\r\nTo: {recipient}\r\nMessage-ID: <{ids}@acme.invalid>\r\n'
+                .encode() + b'Subject: ' + subject + b'\r\n\r\n')}}
+
+        inbox.fetch.side_effect = fetch
     return inbox
 
 
@@ -229,12 +242,10 @@ class CredentialTest(unittest.TestCase):
 
     def test_challenge_uses_prepared_mail_connections_until_cleanup(self):
         auth = self._mail_authenticator()
-        inbox = _inbox()
+        inbox = _inbox(messages={4: (b'ACME: earlier', 'offline@example.invalid'),
+                                 5: (b'ACME: test', 'offline@example.invalid')})
         inbox.search.side_effect = [[2], [4, 5]]
         inbox.idle_check.return_value = [(3, b'FETCH', (b'FLAGS', ())), (12, b'EXISTS')]
-        inbox.fetch.return_value = {5: {b'BODY[]': (
-            b'From: test@acme.invalid\r\nTo: offline@example.invalid\r\n'
-            b'Message-ID: <test@acme.invalid>\r\nSubject: ACME: test\r\n\r\n')}}
         challenge = mock.Mock(domain='offline@example.invalid')
         with mock.patch.object(imap.imapclient, 'IMAPClient',
                                side_effect=[inbox, ssl.SSLEOFError('unexpected second handshake')]) as connect, \
@@ -247,7 +258,7 @@ class CredentialTest(unittest.TestCase):
             self.assertTrue(connect.call_args.kwargs['ssl_context'].check_hostname)
             self.assertEqual(connect.call_args.kwargs['ssl_context'].verify_mode, ssl.CERT_REQUIRED)
             smtp.assert_called_once()
-            inbox.fetch.assert_called_once_with(5, ['BODY.PEEK[]'])
+            inbox.fetch.assert_called_with(5, ['BODY.PEEK[]'])
             inbox.idle_done.assert_called_once()
             smtp.return_value.sendmail.assert_called_once()
             inbox.logout.assert_not_called()
@@ -258,18 +269,11 @@ class CredentialTest(unittest.TestCase):
 
     def test_recovery_keeps_the_original_uid_boundary_for_each_recipient(self):
         auth = self._mail_authenticator()
-        first, second = _inbox(), _inbox(next_uid=7)
+        recipients = {4: 'one@example.invalid', 5: 'two@example.invalid', 6: 'other@example.invalid'}
+        first = _inbox()
+        second = _inbox(next_uid=7, messages={uid: (b'ACME: test', to) for uid, to in recipients.items()})
         first.idle_check.side_effect = imap.imaplib.IMAP4.abort('disconnected')
         second.search.side_effect = [[2, 4, 5, 6], [2, 5, 6]]
-        recipients = {4: 'one@example.invalid', 5: 'two@example.invalid', 6: 'other@example.invalid'}
-
-        def fetch(uid, fields):
-            self.assertEqual(fields, ['BODY.PEEK[]'])
-            return {uid: {b'BODY[]': (
-                f'From: test@acme.invalid\r\nTo: {recipients[uid]}\r\n'
-                f'Message-ID: <{uid}@acme.invalid>\r\nSubject: ACME: test\r\n\r\n').encode()}}
-
-        second.fetch.side_effect = fetch
         challenges = [mock.Mock(domain=recipients[uid]) for uid in (4, 5)]
         for challenge in challenges:
             challenge.challb.chall.from_addr = 'test@acme.invalid'
@@ -285,6 +289,36 @@ class CredentialTest(unittest.TestCase):
         for call in second.search.call_args_list:
             self.assertIn('3:*', call.args[0])
 
+    def test_late_read_challenge_does_not_depend_on_subject_index(self):
+        auth = self._mail_authenticator()
+        inbox = _inbox(messages={3: (b'Unrelated', 'other@example.invalid'),
+                                 4: (b'ACME: test', 'Recipient <offline@example.invalid>')})
+        challenge = mock.Mock(domain='offline@example.invalid')
+        challenge.challb.chall.from_addr = 'test@acme.invalid'
+        with mock.patch.object(imap.imapclient, 'IMAPClient', return_value=inbox), \
+                mock.patch.object(imap, 'SMTP') as smtp, mock.patch.object(imap, 'display_util') as display, \
+                mock.patch.object(imap.castle.utils, 'ChallengeFromSubject', return_value=('answer', 'reply')), \
+                mock.patch.object(imap, 'time') as clock:
+            clock.monotonic.return_value = 0
+
+            def search(terms):
+                if 'UNSEEN' in terms or 'SUBJECT' in terms:
+                    return []
+                return [3, 4] if clock.monotonic.return_value >= 595 else [3]
+
+            def wait(timeout):
+                clock.monotonic.return_value += timeout
+
+            inbox.search.side_effect = search
+            inbox.idle_check.side_effect = wait
+            auth.prepare()
+            self.assertEqual(auth.perform([challenge]), ['answer'])
+            auth.cleanup([challenge])
+        self.assertIn('10 minutes', display.notification.call_args_list[0].args[0])
+        self.assertEqual([c.args[0] for c in inbox.fetch.call_args_list if c.args[1] == ['BODY.PEEK[]']], [4])
+        smtp.return_value.sendmail.assert_called_once()
+        self.assertEqual(smtp.return_value.sendmail.call_args.args[0], challenge.domain)
+
     def test_replaced_inbox_cannot_reuse_the_old_uid_boundary(self):
         auth = self._mail_authenticator()
         first, second = _inbox(), _inbox(next_uid=30, validity=10)
@@ -299,19 +333,44 @@ class CredentialTest(unittest.TestCase):
         second.search.assert_not_called()
         smtp.return_value.sendmail.assert_not_called()
 
-    def test_only_historical_mail_times_out_without_a_response(self):
+    def test_only_historical_mail_times_out_after_ten_minutes_without_a_response(self):
         auth = self._mail_authenticator()
         inbox = _inbox()
         inbox.search.return_value = [2]
         with mock.patch.object(imap.imapclient, 'IMAPClient', return_value=inbox), \
                 mock.patch.object(imap, 'SMTP') as smtp, mock.patch.object(imap, 'display_util'), \
                 mock.patch.object(imap, 'time') as clock:
-            clock.monotonic.side_effect = [0, 1, 61]
+            clock.monotonic.return_value = 0
+
+            def wait(timeout):
+                clock.monotonic.return_value += timeout
+
+            inbox.idle_check.side_effect = wait
             auth.prepare()
-            with self.assertRaisesRegex(imap.errors.AuthorizationError, 'Timed out'):
+            with self.assertRaisesRegex(imap.errors.AuthorizationError, '10 minutes.*Spam'):
                 auth.perform([mock.Mock(domain='offline@example.invalid')])
             auth.cleanup([])
+        self.assertEqual(clock.monotonic.return_value, 600)
         inbox.fetch.assert_not_called()
+        inbox.add_flags.assert_not_called()
+        smtp.return_value.sendmail.assert_not_called()
+
+    def test_recipient_mismatch_is_reported_without_exposing_mail(self):
+        auth = self._mail_authenticator()
+        inbox = _inbox(messages={3: (b'ACME: private-subject', 'offline@example.invalid, other@example.invalid')})
+        inbox.search.return_value = [3]
+        challenge = mock.Mock(domain='offline@example.invalid')
+        challenge.challb.chall.from_addr = 'test@acme.invalid'
+        with mock.patch.object(imap.imapclient, 'IMAPClient', return_value=inbox), \
+                mock.patch.object(imap, 'SMTP') as smtp, mock.patch.object(imap, 'display_util'), \
+                mock.patch.object(imap, 'time') as clock:
+            clock.monotonic.side_effect = [0, 601]
+            auth.prepare()
+            with self.assertRaisesRegex(imap.errors.AuthorizationError, 'sender or recipient') as caught:
+                auth.perform([challenge])
+            auth.cleanup([challenge])
+        self.assertNotIn('@', str(caught.exception))
+        self.assertNotIn('private-subject', str(caught.exception))
         inbox.add_flags.assert_not_called()
         smtp.return_value.sendmail.assert_not_called()
 

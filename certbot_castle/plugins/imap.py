@@ -28,6 +28,9 @@ logger = logging.getLogger(__name__)
 # IMAPClient debug logs include the authenticated user and wire traffic.
 logging.getLogger('imapclient').setLevel(logging.WARNING)
 
+_CHALLENGE_WAIT_MINUTES = 10
+
+
 class Authenticator(common.Plugin, interfaces.Authenticator, metaclass=abc.ABCMeta):
 
     description = "Automatic S/MIME challenge by using IMAP integration"
@@ -151,23 +154,39 @@ class Authenticator(common.Plugin, interfaces.Authenticator, metaclass=abc.ABCMe
             self.imap.idle_check(timeout=timeout)
         self.imap.idle_done()
 
+    def _new_challenge_mail(self, examined):
+        # A range ending in * can include the last older UID. A mail app may
+        # already have marked the new challenge read before we see it.
+        uids = self.imap.search(['UID', f'{self._first_uid}:*', 'UNDELETED'])
+        pending = [uid for uid in uids if uid >= self._first_uid and uid not in examined]
+        if not pending:
+            return
+
+        # Avoid relying on the server's subject index or fetching unrelated bodies.
+        headers = self.imap.fetch(pending, ['BODY.PEEK[HEADER.FIELDS (SUBJECT)]'])
+        for uid in sorted(pending, reverse=True):
+            fields = headers.get(uid, {})
+            header = fields.get(b'BODY[HEADER.FIELDS (SUBJECT)]', fields.get(b'BODY[HEADER.FIELDS ("SUBJECT")]'))
+            if header is None:
+                continue
+            subject = email.message_from_bytes(header, policy=policy.default).get('Subject', '')
+            if not subject.startswith('ACME: '):
+                examined.add(uid)
+                continue
+            body = self.imap.fetch(uid, ['BODY.PEEK[]']).get(uid, {}).get(b'BODY[]')
+            if body is not None:
+                examined.add(uid)
+                yield uid, email.message_from_bytes(body, _class=EmailMessage, policy=policy.default)
+
     def _challenge_messages(self):
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + _CHALLENGE_WAIT_MINUTES * 60
         examined = set()
         reconnects = 0
         while True:
             try:
                 # EXISTS is a mailbox count, not a message ID. Use IDLE only
                 # to wake up; a UID search also covers arrivals during DONE.
-                uids = self.imap.search(['UID', f'{self._first_uid}:*', 'UNSEEN', 'UNDELETED', 'SUBJECT', 'ACME: '])
-                for uid in sorted(uids, reverse=True):
-                    # A range ending in * can include the last older UID.
-                    if uid < self._first_uid or uid in examined:
-                        continue
-                    data = self.imap.fetch(uid, ['BODY.PEEK[]']).get(uid, {})
-                    examined.add(uid)
-                    if b'BODY[]' in data:
-                        yield uid, email.message_from_bytes(data[b'BODY[]'], _class=EmailMessage, policy=policy.default)
+                yield from self._new_challenge_mail(examined)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return
@@ -181,19 +200,25 @@ class Authenticator(common.Plugin, interfaces.Authenticator, metaclass=abc.ABCMe
                 self._connect_imap(self._imap_ssl_context, recovering=True)
 
     def _perform_emailreply00(self, achall):
-        text = 'A challenge request for S/MIME certificate has been sent. In few minutes, ACME server will send a challenge e-mail to requested recipient {}. You do not need to take ANY action, as it will be replied automatically.'.format(achall.domain)
-        display_util.notification(text,pause=False)
+        display_util.notification(
+            f'Waiting up to {_CHALLENGE_WAIT_MINUTES} minutes for a new ACME challenge email in INBOX. '
+            'The app will reply automatically. If the new challenge lands in Spam or Junk, move it to INBOX.',
+            pause=False)
+        address_mismatch = False
         for uid, msg in self._challenge_messages():
             if not msg.get('Subject'):
                 continue
             try:
                 response, body = castle.utils.ProcessEmailChallenge(msg, achall)
-            except (castle.utils.BadSubject, castle.utils.FromAddressMismatch, castle.utils.ReceiptAddressMismatch):
+            except castle.utils.BadSubject:
+                continue
+            except (castle.utils.FromAddressMismatch, castle.utils.ReceiptAddressMismatch):
+                address_mismatch = True
                 continue
             except castle.exception.Error as exc:
                 raise errors.AuthorizationError(str(exc)) from None
             to = msg.get('Reply-To', msg['From'])
-            me = msg['To']
+            me = achall.domain
             message = 'From: {}\n'.format(me)
             message += 'To: {}\n'.format(to)
             message += 'In-Reply-To: {}\n'.format(msg['Message-ID'])
@@ -210,7 +235,13 @@ class Authenticator(common.Plugin, interfaces.Authenticator, metaclass=abc.ABCMe
             self.imap.add_flags(uid, imapclient.DELETED)
             display_util.notification('The ACME response has been sent successfully!', pause=False)
             return response
-        raise errors.AuthorizationError('Timed out waiting for a new ACME challenge email in INBOX.')
+        if address_mismatch:
+            raise errors.AuthorizationError(
+                f'No matching challenge after {_CHALLENGE_WAIT_MINUTES} minutes. A new ACME email had a different '
+                'sender or recipient. Check the requested address and IMAP mailbox.')
+        raise errors.AuthorizationError(
+            f'No matching ACME challenge email found in INBOX after {_CHALLENGE_WAIT_MINUTES} minutes. '
+            'Check Spam, Junk and any mail rules that move new messages.')
 
     def _discard_imap(self):
         try:

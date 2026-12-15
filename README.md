@@ -32,7 +32,7 @@ pip install https://github.com/jamesconsultingllc/acme_email/archive/<commit-sha
 
 Replace `<commit-sha>` with the full 40-character commit hash to install.
 
-This fork reports its version as `0.17.2+jclc.4`. The `+jclc.N` local version label marks a build of this fork. It sorts above the stock `0.17.2` release, so the two can be told apart with `pip show certbot-castle` or `certbot_castle.__version__`, and installing the fork replaces a stock install, including an editable one.
+This fork reports its version as `0.17.2+jclc.5`. The `+jclc.N` local version label marks a build of this fork. It sorts above the stock `0.17.2` release, so the two can be told apart with `pip show certbot-castle` or `certbot_castle.__version__`, and installing the fork replaces a stock install, including an editable one.
 
 ## How to use it
 The ACME Email S/MIME client, implemented in the `certbot_castle.client` module and started from the command line with `cli.py`, utilizes the Certbot framework for managing ACME protocols. Although the official software lacks support for S/MIME certification, we've devised a workaround by bypassing certain procedures, primarily the Certificate Signature Request (CSR), to adhere to standard specifications.
@@ -175,7 +175,7 @@ Notes:
 2. This authenticator works with "normal" email accounts and does not support OAuth login (e.g., Gmail).
 3. The ACME messages are retrieved from the INBOX. Ensure correct spam filtering or pre-filtering rules are in place.
 4. If issues arise, consider using the interactive authenticator.
-5. Each certificate uses its own IMAP and SMTP connections. The client keeps them open from sign-in through the challenge. It checks only new, unread challenge messages, even after an IMAP reconnect. Leave the challenge email unread so the client can answer it.
+5. Each certificate uses its own IMAP and SMTP connections. The client waits up to 10 minutes per challenge, checking subject headers of new INBOX messages even if another mail app marked them read. It ignores mail already in INBOX when the request started, including after a reconnect. If the new challenge goes to Spam or Junk, move only that message to INBOX while the client is waiting.
 
 #### Using MAPI/Outlook authenticator
 With this authenticator, no login and password are provided in the CLI since it uses Outlook client to manage the account. This authenticator works with OAuth email providers.

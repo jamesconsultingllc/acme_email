@@ -6,6 +6,7 @@ Created on Thu Nov 11 19:12:12 2021
 """
 
 import email
+from email.headerregistry import AddressHeader
 from . import dkim
 from . import pkcs7
 from . import exception
@@ -41,7 +42,16 @@ def ProcessEmailChallenge(msg, achall):
         raise BadSubject
     if (email.utils.parseaddr(msg['From'])[1] != achall.challb.chall.from_addr):
         raise FromAddressMismatch
-    if (msg['To'] != achall.domain):
+    recipients = msg.get_all('To', [])
+    if len(recipients) != 1:
+        raise ReceiptAddressMismatch
+    recipient = recipients[0]
+    if isinstance(recipient, AddressHeader):
+        if (recipient.defects or len(recipient.addresses) != 1
+                or any(group.display_name is not None for group in recipient.groups)):
+            raise ReceiptAddressMismatch
+        recipient = recipient.addresses[0].addr_spec
+    if recipient != achall.domain:
         raise ReceiptAddressMismatch
     from_addr = email.utils.parseaddr(msg['From'])[1]
 
