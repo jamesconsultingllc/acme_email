@@ -231,7 +231,7 @@ def request_cert(args, config):
             util.safely_remove(csr.file)
 
 def try_open_p12(file,passphrase=None):
-    with open(args.cert_path,'rb') as p12:
+    with open(file,'rb') as p12:
         (private_key, certificate, _) = pkcs12.load_key_and_certificates(p12.read(),passphrase)
         temp_cert = tempfile.NamedTemporaryFile(delete=False)
         temp_cert.write(certificate.public_bytes(Encoding.PEM))
@@ -291,7 +291,10 @@ def renew_certs(args, config):
     renewed = 0
     failed = []
     parse_failures = 0
+    only_cert_name = getattr(args, 'cert_name', None)
     for renewal_file in storage.renewal_conf_files(config):
+        if only_cert_name and storage.lineagename_for_filename(renewal_file) != only_cert_name:
+            continue
         display_util.notification("Processing\n" + renewal_file, pause=False)
         lineage_config = copy.deepcopy(config)
         lineage = renewal.reconstitute(lineage_config, renewal_file)
@@ -362,7 +365,7 @@ def renew_certs(args, config):
     if failed or parse_failures:
         display_util.notify(f"{len(failed)} renew failure(s), {parse_failures} parse failure(s)")
 
-def main(args):
+def main(args, displayer=None):
     ## Prepare storage system
     command = args.command.lower()
     log.pre_arg_parse_setup()
@@ -375,8 +378,12 @@ def main(args):
         certbot_main.make_or_verify_needed_dirs(config)
     except errors.Error:
         raise
-    with certbot_main.make_displayer(config) as displayer:
+    if displayer is not None:
+        # A caller (e.g. the GUI worker) supplies its own display object.
         display_obj.set_display(displayer)
+    else:
+        with certbot_main.make_displayer(config) as displayer:
+            display_obj.set_display(displayer)
 
     if (command == 'cert'):
         request_cert(args, config)
@@ -397,6 +404,7 @@ def parse_args():
     parser.add_argument('-t','--test', help='Tests the certification from a staging server', action='store_true')
     parser.add_argument('--dry-run', help='Do not store any file. For testing', action='store_true')
     parser.add_argument('--force', help='Force renewal of certificates (renew command)', action='store_true')
+    parser.add_argument('--cert-name', help='Renew only the certificate lineage with this name (renew command)')
     parser.add_argument('-n','--non-interactive', help='Runs the certification without any user interaction', action='store_true')
     parser.add_argument('-c','--config-dir', help='Configuration directory')
     parser.add_argument('-w','--work-dir', help='Working directory')

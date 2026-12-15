@@ -56,7 +56,9 @@ setup(
         'Topic :: Utilities',
     ],
     install_requires=INSTALL_REQUIRES,
+    extras_require={'desktop': ['pywebview']},
     include_package_data=True,
+    package_data={'certbot_castle.gui': ['static/*']},
     entry_points={
         'certbot.plugins': [
             'castle-interactive = certbot_castle.plugins.interactive:Authenticator',

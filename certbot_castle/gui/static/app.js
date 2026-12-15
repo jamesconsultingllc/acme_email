@@ -1,0 +1,436 @@
+(function () {
+  'use strict';
+
+  var $ = function (id) { return document.getElementById(id); };
+
+  function h(tag, attrs) {
+    var el = document.createElement(tag);
+    Object.keys(attrs || {}).forEach(function (key) {
+      if (key === 'class') el.className = attrs[key];
+      else if (key === 'text') el.textContent = attrs[key];
+      else if (key.slice(0, 2) === 'on') el.addEventListener(key.slice(2), attrs[key]);
+      else if (attrs[key] !== false && attrs[key] != null) el.setAttribute(key, attrs[key]);
+    });
+    for (var i = 2; i < arguments.length; i++) {
+      var child = arguments[i];
+      if (child == null) continue;
+      el.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+    }
+    return el;
+  }
+
+  function request(method, path, body) {
+    var options = { method: method, credentials: 'same-origin', headers: {} };
+    if (method === 'POST') {
+      options.headers = { 'Content-Type': 'application/json', 'X-ACME-Email': '1' };
+      options.body = JSON.stringify(body || {});
+    }
+    return fetch(path, options).then(function (response) {
+      return response.json().catch(function () { return {}; }).then(function (data) {
+        if (!response.ok) throw new Error(data.error || 'The interface server refused the request.');
+        return data;
+      });
+    }, function () {
+      throw new Error('The interface server is not running any more. Start gui.py again.');
+    });
+  }
+
+  function showError(el, message) {
+    el.textContent = message || '';
+    el.hidden = !message;
+  }
+
+  // ---- Views -------------------------------------------------------------
+  var views = ['certificates', 'request', 'activity'];
+
+  function route() {
+    var view = location.hash.replace('#', '');
+    if (views.indexOf(view) < 0) view = 'certificates';
+    views.forEach(function (name) { $('view-' + name).hidden = name !== view; });
+    document.querySelectorAll('.nav-link').forEach(function (link) {
+      if (link.dataset.view === view) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
+    });
+    if (view === 'certificates') loadCertificates();
+    window.scrollTo(0, 0);
+  }
+
+  // ---- Certificates ------------------------------------------------------
+  var dateFormat = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+  function day(iso) { return dateFormat.format(new Date(iso)); }
+
+  function stateText(cert) {
+    if (cert.status === 'revoked') return 'Revoked';
+    if (cert.status === 'unreadable') return 'Cannot be read';
+    if (cert.status === 'expired') return 'Expired ' + day(cert.not_after);
+    var days = cert.days_left;
+    var left = days < 1 ? 'Expires today' : days === 1 ? 'Expires tomorrow' : 'Expires in ' + days + ' days';
+    return cert.status === 'expiring' ? left : 'Valid, ' + left.charAt(0).toLowerCase() + left.slice(1);
+  }
+
+  function lifeBar(cert) {
+    var start = new Date(cert.not_before).getTime();
+    var end = new Date(cert.not_after).getTime();
+    var span = Math.max(end - start, 1);
+    var spent = Math.min(Math.max((Date.now() - start) / span, 0), 1) * 100;
+    var windowShare = Math.min(30 * 864e5 / span, 1) * 100;
+    var spentEl = h('div', { class: 'life-spent' });
+    spentEl.style.width = spent + '%';
+    var windowEl = h('div', { class: 'life-window', title: 'Renewal is due in the last 30 days' });
+    windowEl.style.width = windowShare + '%';
+    var now = h('div', { class: 'life-now', title: 'Today' });
+    now.style.left = spent + '%';
+    var label = 'Issued ' + day(cert.not_before) + ', expires ' + day(cert.not_after);
+    return h('div', { class: 'life' },
+      h('div', { class: 'life-track', role: 'img', 'aria-label': label }, windowEl, spentEl, now),
+      h('div', { class: 'life-ends' },
+        h('span', { text: 'Issued ' + day(cert.not_before) }),
+        h('span', { text: 'Expires ' + day(cert.not_after) })));
+  }
+
+  function fact(list, term, value, code) {
+    if (!value) return;
+    list.appendChild(h('dt', { text: term }));
+    list.appendChild(h('dd', { text: value, class: code ? 'code' : null }));
+  }
+
+  function certCard(cert) {
+    var title = h('h2', { class: 'cert-emails', text: cert.emails.join(', ') });
+    if (cert.staging) title.appendChild(h('span', { class: 'tag', text: 'Staging' }));
+    var card = h('article', { class: 'cert ' + cert.status },
+      h('div', { class: 'cert-top' }, title, h('span', { class: 'cert-state', text: stateText(cert) })));
+
+    if (cert.status === 'unreadable') {
+      card.appendChild(h('p', { class: 'hint', text: 'The certificate file at ' + cert.cert_path + ' is missing or damaged.' }));
+      return card;
+    }
+    card.appendChild(lifeBar(cert));
+
+    var actions = h('div', { class: 'cert-actions' });
+    if (cert.has_pfx) {
+      actions.appendChild(h('a', { class: 'btn', text: 'Download .pfx',
+        href: '/api/certificates/' + encodeURIComponent(cert.name) + '/pfx', download: cert.name + '.pfx' }));
+    }
+    if (cert.status !== 'revoked') {
+      actions.appendChild(h('button', { type: 'button', class: 'btn', text: 'Renew now',
+        onclick: function () { startJob({ command: 'renew', cert_name: cert.name, force: true }); } }));
+      actions.appendChild(h('button', { type: 'button', class: 'btn danger', text: 'Revoke',
+        onclick: function () { openRevoke(cert); } }));
+    }
+    card.appendChild(actions);
+
+    var facts = h('dl', { class: 'facts' });
+    fact(facts, 'Issued by', cert.issuer);
+    fact(facts, 'May be used for', cert.key_usage.join(', '));
+    fact(facts, 'Renews with', cert.renews_with);
+    fact(facts, 'Serial number', cert.serial, true);
+    fact(facts, 'SHA-256 fingerprint', cert.fingerprint, true);
+    fact(facts, 'Stored as', cert.name, true);
+    card.appendChild(h('details', {}, h('summary', { text: 'Details' }), facts));
+    return card;
+  }
+
+  function loadCertificates() {
+    return request('GET', '/api/certificates').then(function (data) {
+      var list = $('cert-list');
+      list.textContent = '';
+      if (!data.certificates.length) {
+        list.appendChild(h('div', { class: 'empty' },
+          h('strong', { text: 'No certificates yet' }),
+          'Request one for your email address to sign and encrypt mail. It takes a few minutes and one reply to an email.'));
+      }
+      data.certificates.forEach(function (cert) { list.appendChild(certCard(cert)); });
+      $('renew-due').hidden = !data.certificates.length;
+    }).catch(function (e) {
+      $('cert-list').textContent = '';
+      $('cert-list').appendChild(h('p', { class: 'form-error', text: e.message }));
+    });
+  }
+
+  // ---- Request form ------------------------------------------------------
+  var form = $('request-form');
+
+  function syncMethod() {
+    var method = form.elements.method.value;
+    form.querySelectorAll('.method-fields').forEach(function (block) {
+      block.hidden = block.dataset.method !== method;
+    });
+  }
+
+  function syncPassphrase() {
+    var off = form.elements.no_passphrase.checked;
+    form.elements.passphrase.disabled = off;
+    form.elements.passphrase2.disabled = off;
+  }
+
+  function field(name) {
+    var el = form.elements[name];
+    return el.type === 'checkbox' ? el.checked : el.value;
+  }
+
+  form.addEventListener('change', function () { syncMethod(); syncPassphrase(); });
+
+  form.addEventListener('submit', function (event) {
+    event.preventDefault();
+    var error = $('request-error');
+    showError(error, '');
+    if (!field('no_passphrase') && field('passphrase') !== field('passphrase2')) {
+      return showError(error, 'The two passphrases do not match.');
+    }
+    var payload = { command: 'cert', emails: field('emails').split(/[\s,;]+/).filter(Boolean), usage: [] };
+    form.querySelectorAll('input[name="usage"]:checked').forEach(function (box) { payload.usage.push(box.value); });
+    ['method', 'host', 'port', 'login', 'password', 'ssl', 'smtp_host', 'smtp_port', 'smtp_method',
+      'smtp_login', 'smtp_password', 'tb_profile', 'tb_bin', 'tb_unsafe', 'outlook_account',
+      'passphrase', 'no_passphrase', 'contact', 'agree_tos', 'test', 'dry_run', 'no_verify_ssl',
+      'key_path'].forEach(function (name) { payload[name] = field(name); });
+    startJob(payload, error).then(function (started) {
+      if (!started) return;
+      ['password', 'smtp_password', 'passphrase', 'passphrase2'].forEach(function (name) {
+        form.elements[name].value = '';
+      });
+    });
+  });
+
+  // ---- Revoke dialog -----------------------------------------------------
+  var dialog = $('revoke-dialog');
+  var revokeForm = $('revoke-form');
+  var revoking = null;
+
+  function openRevoke(cert) {
+    revoking = cert;
+    revokeForm.reset();
+    showError($('revoke-error'), '');
+    $('revoke-file-fields').hidden = !!cert;
+    $('revoke-title').textContent = cert ? 'Revoke ' + cert.emails.join(', ') + '?' : 'Revoke a certificate from a file';
+    $('revoke-text').textContent = cert
+      ? 'Mail signed with this certificate stops being trusted. This cannot be undone; you can request a new certificate afterwards.'
+      : 'Use this for a certificate that is not in the list. Revoking cannot be undone.';
+    dialog.showModal();
+  }
+
+  $('revoke-file').addEventListener('click', function () { openRevoke(null); });
+  $('revoke-keep').addEventListener('click', function () { dialog.close(); });
+  revokeForm.addEventListener('submit', function (event) {
+    event.preventDefault();
+    var payload = { command: 'revoke', reason: revokeForm.elements.reason.value };
+    if (revoking) {
+      payload.cert_name = revoking.name;
+    } else {
+      ['cert_path', 'key_path', 'passphrase'].forEach(function (name) {
+        payload[name] = revokeForm.elements[name].value;
+      });
+      payload.test = revokeForm.elements.test.checked;
+    }
+    startJob(payload, $('revoke-error')).then(function (started) { if (started) dialog.close(); });
+  });
+
+  $('renew-due').addEventListener('click', function () { startJob({ command: 'renew' }); });
+
+  // ---- Jobs --------------------------------------------------------------
+  var job = null;        // { id, next, status }
+  var timer = null;
+  var lastOutput = null; // <pre> that consecutive output lines are appended to
+  var RESPONSE = /-----BEGIN ACME RESPONSE-----[\s\S]*?-----END ACME RESPONSE-----/;
+  var statusText = {
+    running: 'Running',
+    succeeded: 'Finished',
+    failed: 'Failed',
+    cancelled: 'Cancelled'
+  };
+
+  function startJob(payload, errorEl) {
+    return request('POST', '/api/jobs', payload).then(function (summary) {
+      watch(summary.id);
+      location.hash = '#activity';
+      return true;
+    }).catch(function (e) {
+      if (errorEl) showError(errorEl, e.message);
+      else window.alert(e.message);
+      return false;
+    });
+  }
+
+  function watch(id) {
+    clearTimeout(timer);
+    job = { id: id, next: 0, status: 'running' };
+    lastOutput = null;
+    $('job-events').textContent = '';
+    $('job-empty').hidden = true;
+    var after = document.querySelector('.after-job');
+    if (after) after.remove();
+    poll();
+  }
+
+  function poll() {
+    var current = job;
+    request('GET', '/api/jobs/' + current.id + '?since=' + current.next).then(function (data) {
+      if (job !== current) return;
+      data.events.forEach(function (event) { renderEvent(event, data); });
+      current.next = data.next;
+      current.status = data.status;
+      renderStatus(data);
+      if (data.status === 'running') timer = setTimeout(poll, 700);
+      else finished(data);
+    }).catch(function (e) {
+      if (job !== current) return;
+      $('job-status').className = 'job-status failed';
+      $('job-status').textContent = e.message;
+    });
+  }
+
+  function renderStatus(data) {
+    $('job-title').textContent = data.title;
+    var status = $('job-status');
+    status.className = 'job-status ' + data.status;
+    var text = statusText[data.status];
+    if (data.status === 'running' && data.pending_prompt) text = 'Waiting for your answer below';
+    if (data.status === 'failed' && data.error) text = 'Failed: ' + data.error;
+    if (data.status === 'succeeded' && data.error) text = 'Finished, but: ' + data.error;
+    status.textContent = text;
+    $('job-cancel').hidden = data.status !== 'running';
+    var dot = $('activity-dot');
+    dot.hidden = data.status !== 'running';
+    dot.className = 'dot' + (data.pending_prompt ? ' ask' : '');
+  }
+
+  function finished(data) {
+    var after = h('p', { class: 'after-job' });
+    if (data.status === 'succeeded') {
+      after.appendChild(h('a', { class: 'btn primary', href: '#certificates', text: 'Show certificates' }));
+    } else if (data.command === 'cert') {
+      after.appendChild(h('a', { class: 'btn', href: '#request', text: 'Back to the request' }));
+    }
+    $('job-events').after(after);
+  }
+
+  function copyText(text, button) {
+    var done = function () {
+      button.textContent = 'Copied';
+      setTimeout(function () { button.textContent = 'Copy response'; }, 2000);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, function () { fallbackCopy(text); done(); });
+    } else { fallbackCopy(text); done(); }
+  }
+
+  function fallbackCopy(text) {
+    var area = h('textarea', {});
+    area.value = text;
+    document.body.appendChild(area);
+    area.select();
+    try { document.execCommand('copy'); } catch (e) { /* the text stays selectable */ }
+    area.remove();
+  }
+
+  function renderEvent(event, data) {
+    var list = $('job-events');
+    if (event.type === 'output') {
+      if (!lastOutput) {
+        if (!event.text.trim()) return;
+        lastOutput = h('pre', {});
+        list.appendChild(h('li', { class: 'event output' }, lastOutput));
+      }
+      lastOutput.textContent += (lastOutput.textContent ? '\n' : '') + event.text;
+      var item = lastOutput.parentNode;
+      var match = RESPONSE.exec(lastOutput.textContent);
+      if (match && !item.classList.contains('response')) {
+        item.classList.add('response');
+        lastOutput.textContent = match[0];
+        item.appendChild(h('button', { type: 'button', class: 'btn primary', text: 'Copy response',
+          onclick: function (e) { copyText(match[0], e.currentTarget); } }));
+        lastOutput = null;
+      }
+      return;
+    }
+    lastOutput = null;
+    if (event.type === 'notify') {
+      list.appendChild(h('li', { class: 'event notify', text: event.text.trim() }));
+    } else if (event.type === 'log') {
+      list.appendChild(h('li', { class: 'event log', text: event.text }));
+    } else if (event.type === 'prompt') {
+      list.appendChild(promptItem(event, data.status === 'running' && data.pending_prompt === event.id));
+    } else if (event.type === 'answered') {
+      var prompt = document.querySelector('[data-prompt="' + event.id + '"]');
+      if (prompt) closePrompt(prompt);
+    }
+  }
+
+  function closePrompt(item) {
+    item.classList.add('answered');
+    item.querySelectorAll('input, button, select').forEach(function (el) { el.disabled = true; });
+  }
+
+  function promptItem(event, open) {
+    var item = h('li', { class: 'event prompt', 'data-prompt': event.id });
+    var text = event.text.trim();
+    var isSubject = /^subject:?$/i.test(text);
+    item.appendChild(h('p', { class: 'prompt-text',
+      text: isSubject ? 'Paste the entire subject of the challenge email, including "ACME:"' : text }));
+    var row = h('form', { class: 'prompt-row' });
+    var error = h('p', { class: 'form-error', hidden: '' });
+    var answer = function (value) {
+      request('POST', '/api/jobs/' + job.id + '/answer', { id: event.id, value: value })
+        .then(function () { closePrompt(item); showError(error, ''); })
+        .catch(function (e) { showError(error, e.message); });
+    };
+
+    if (event.kind === 'yesno') {
+      row.appendChild(h('button', { type: 'button', class: 'btn primary', text: event.yes_label || 'Yes',
+        onclick: function () { answer(true); } }));
+      row.appendChild(h('button', { type: 'button', class: 'btn', text: event.no_label || 'No',
+        onclick: function () { answer(false); } }));
+    } else if (event.kind === 'menu' || event.kind === 'checklist') {
+      var many = event.kind === 'checklist';
+      var options = h('div', {});
+      (event.choices || []).forEach(function (choice, index) {
+        options.appendChild(h('label', { class: 'check' },
+          h('input', { type: many ? 'checkbox' : 'radio', name: 'choice', value: many ? choice : String(index),
+            checked: !many && index === 0 ? '' : null }), choice));
+      });
+      row.appendChild(options);
+      row.appendChild(h('button', { type: 'submit', class: 'btn primary', text: 'Continue' }));
+      row.addEventListener('submit', function (e) {
+        e.preventDefault();
+        var picked = Array.prototype.map.call(row.querySelectorAll('input:checked'), function (el) { return el.value; });
+        answer(many ? picked : Number(picked[0] || 0));
+      });
+    } else {
+      var input = h('input', { type: event.kind === 'secret' ? 'password' : 'text', autocomplete: 'off',
+        'aria-label': text, placeholder: isSubject ? 'ACME: ...' : null });
+      if (event.default) input.value = event.default;
+      row.appendChild(input);
+      row.appendChild(h('button', { type: 'submit', class: 'btn primary', text: 'Continue' }));
+      row.addEventListener('submit', function (e) {
+        e.preventDefault();
+        if (isSubject && !input.value.trim()) return showError(error, 'Paste the subject of the challenge email first.');
+        answer(event.kind === 'secret' ? input.value : input.value.trim());
+      });
+      if (open) setTimeout(function () { input.focus(); }, 0);
+    }
+    item.appendChild(row);
+    item.appendChild(error);
+    if (!open) closePrompt(item);
+    return item;
+  }
+
+  $('job-cancel').addEventListener('click', function () {
+    if (job) request('POST', '/api/jobs/' + job.id + '/cancel').catch(function () {});
+  });
+
+  // ---- Start -------------------------------------------------------------
+  request('GET', '/api/state').then(function (state) {
+    $('config-dir').textContent = state.config_dir;
+    $('version').textContent = 'Version ' + state.version;
+    if (!state.windows) {
+      var outlook = $('choice-outlook');
+      outlook.classList.add('unavailable');
+      outlook.querySelector('input').disabled = true;
+    }
+    if (state.job) watch(state.job.id);
+  }).catch(function () {});
+
+  syncMethod();
+  syncPassphrase();
+  window.addEventListener('hashchange', route);
+  route();
+}());
