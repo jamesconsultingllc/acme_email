@@ -12,7 +12,7 @@ import uuid
 from certbot_castle.gui import certs
 
 EMAIL_RE = re.compile(r'^[^@\s*]+@[^@\s*]+\.[^@\s*]+$')
-USAGES = ('digitalSignature', 'contentCommitment', 'keyEncipherment', 'keyAgreement')
+USAGES = ('digitalSignature', 'contentCommitment', 'keyEncipherment')
 REASONS = ('unspecified', 'keycompromise', 'affiliationchanged', 'superseded',
            'cessationofoperation')
 SMTP_METHODS = ('STARTTLS', 'SSL', 'plain')
@@ -68,7 +68,9 @@ def build_job(payload, config_dir):
         if contact and not EMAIL_RE.match(contact):
             raise JobError('The contact address is not a valid email address.')
         args['contact'] = contact
-        usage = [u for u in (payload.get('usage') or []) if u in USAGES]
+        usage = list(dict.fromkeys(payload.get('usage') or []))
+        if any(u not in USAGES for u in usage):
+            raise JobError('Unknown certificate usage.')
         args['usage'] = usage or None
         args['key_path'] = _text(payload, 'key_path')
         if args['key_path'] and not os.path.isfile(args['key_path']):

@@ -114,7 +114,8 @@ class GuiTest(unittest.TestCase):
         ok = dict(command='cert', emails=['me@example.com'], agree_tos=True, passphrase='x')
         build_job(ok, self.dir)
         for change in (dict(emails=[]), dict(emails=['*@example.com']), dict(agree_tos=False),
-                       dict(passphrase=''), dict(method='imap'), dict(method='nope')):
+                       dict(passphrase=''), dict(method='imap'), dict(method='nope'),
+                       dict(usage=['keyAgreement'])):
             with self.assertRaises(JobError):
                 build_job(dict(ok, **change), self.dir)
         _, args, _, _ = build_job(dict(ok, passphrase='', no_passphrase=True, method='imap',

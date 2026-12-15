@@ -104,14 +104,13 @@
           <label class="check"><input type="checkbox" name="no_passphrase"> Store the .pfx without a passphrase (anyone who gets the file can sign as you)</label>
         </fieldset>
 
-        <fieldset>
+        <fieldset aria-describedby="usage-hint">
           <legend>What the certificate may be used for</legend>
-          <p class="hint">Leave all unticked for the server's default: signing and encryption.</p>
+          <p class="hint" id="usage-hint">Leave all unticked for the server's default, which is all three.</p>
           <div class="checks">
             <label class="check"><input type="checkbox" name="usage" value="digitalSignature"> Sign messages (digitalSignature)</label>
             <label class="check"><input type="checkbox" name="usage" value="contentCommitment"> Non-repudiation (contentCommitment)</label>
             <label class="check"><input type="checkbox" name="usage" value="keyEncipherment"> Encrypt to you (keyEncipherment)</label>
-            <label class="check"><input type="checkbox" name="usage" value="keyAgreement"> Key agreement (keyAgreement)</label>
           </div>
         </fieldset>
 
