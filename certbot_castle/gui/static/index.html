@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ACME Email S/MIME</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div class="shell">
+  <nav class="rail" aria-label="Sections">
+    <div class="brand">
+      <svg class="seal" viewBox="0 0 40 40" aria-hidden="true">
+        <rect x="3" y="9" width="34" height="23" rx="2.5"/>
+        <path d="M3.5 11 20 23 36.5 11"/>
+        <circle cx="29" cy="27" r="6.5" class="seal-dot"/>
+        <path d="m26.2 27 2 2 3.6-4" class="seal-tick"/>
+      </svg>
+      <div>
+        <div class="brand-name">ACME Email</div>
+        <div class="brand-sub">S/MIME certificates</div>
+      </div>
+    </div>
+    <a class="nav-link" href="#certificates" data-view="certificates">Certificates</a>
+    <a class="nav-link" href="#request" data-view="request">Request a certificate</a>
+    <a class="nav-link" href="#activity" data-view="activity">Activity<span id="activity-dot" class="dot" hidden></span></a>
+    <div class="rail-foot">
+      <p>Keys and passwords stay on this computer.</p>
+      <p>Stored in <span id="config-dir" class="path"></span></p>
+      <p id="version"></p>
+    </div>
+  </nav>
+
+  <main id="main" tabindex="-1">
+    <section id="view-certificates" class="view" hidden>
+      <header class="view-head">
+        <h1>Certificates</h1>
+        <div class="head-actions">
+          <button type="button" class="btn" id="renew-due">Renew certificates that are due</button>
+          <a class="btn primary" href="#request">Request a certificate</a>
+        </div>
+      </header>
+      <div id="cert-list" class="cert-list"></div>
+      <p class="aside"><button type="button" class="linkish" id="revoke-file">Revoke a certificate from a file</button></p>
+    </section>
+
+    <section id="view-request" class="view" hidden>
+      <header class="view-head"><h1>Request a certificate</h1></header>
+      <form id="request-form" class="form" novalidate>
+        <fieldset>
+          <legend>Email addresses to certify</legend>
+          <label for="emails" class="hint">One address per line. Add aliases of the same mailbox to cover them with one certificate.</label>
+          <textarea id="emails" name="emails" rows="2" spellcheck="false" autocomplete="off" placeholder="you@example.com"></textarea>
+        </fieldset>
+
+        <fieldset>
+          <legend>How to answer the challenge</legend>
+          <p class="hint">The server emails a challenge to each address. Someone has to reply to it.</p>
+          <div class="choices" id="methods">
+            <label class="choice"><input type="radio" name="method" value="interactive" checked>
+              <span><strong>Reply by hand</strong><small>You paste the challenge subject here and send the reply yourself. Works with any mailbox.</small></span></label>
+            <label class="choice"><input type="radio" name="method" value="imap">
+              <span><strong>IMAP mailbox</strong><small>This computer reads the challenge and replies for you. Not for accounts that sign in with OAuth, like Gmail.</small></span></label>
+            <label class="choice"><input type="radio" name="method" value="thunderbird">
+              <span><strong>Thunderbird</strong><small>Thunderbird must be open. It shows the reply for you to send.</small></span></label>
+            <label class="choice" id="choice-outlook"><input type="radio" name="method" value="outlook">
+              <span><strong>Outlook</strong><small>Outlook must be running as Administrator. Windows only.</small></span></label>
+          </div>
+
+          <div class="method-fields" data-method="interactive">
+            <p class="note warn">Replying by hand skips the DKIM and S/MIME checks on the challenge email. Check that it really comes from the ACME server before you reply.</p>
+          </div>
+          <div class="method-fields grid" data-method="imap" hidden>
+            <label>IMAP server<input name="host" autocomplete="off" placeholder="imap.example.com"></label>
+            <label>IMAP port<input name="port" inputmode="numeric" placeholder="Detect automatically"></label>
+            <label>IMAP login<input name="login" autocomplete="off"></label>
+            <label>IMAP password<input name="password" type="password" autocomplete="off"></label>
+            <label class="check wide"><input type="checkbox" name="ssl" checked> Connect to IMAP with SSL</label>
+            <label>SMTP server<input name="smtp_host" autocomplete="off" placeholder="smtp.example.com"></label>
+            <label>SMTP port<input name="smtp_port" inputmode="numeric" placeholder="Detect automatically"></label>
+            <label>SMTP security<select name="smtp_method">
+              <option value="">Default</option><option>STARTTLS</option><option>SSL</option><option>plain</option></select></label>
+            <span></span>
+            <label>SMTP login<input name="smtp_login" autocomplete="off" placeholder="Same as IMAP"></label>
+            <label>SMTP password<input name="smtp_password" type="password" autocomplete="off" placeholder="Same as IMAP"></label>
+          </div>
+          <div class="method-fields grid" data-method="thunderbird" hidden>
+            <label>Profile path<input name="tb_profile" autocomplete="off" placeholder="Default profile"></label>
+            <label>Thunderbird program<input name="tb_bin" autocomplete="off" placeholder="Find automatically"></label>
+            <label class="check wide"><input type="checkbox" name="tb_unsafe"> Skip Thunderbird's security checks (only if it reports a security error)</label>
+          </div>
+          <div class="method-fields grid" data-method="outlook" hidden>
+            <label>Outlook account name<input name="outlook_account" autocomplete="off"></label>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>Protect the certificate file</legend>
+          <p class="hint">The certificate is saved as a .pfx file together with its private key.</p>
+          <div class="grid" id="passphrase-fields">
+            <label>Passphrase<input name="passphrase" type="password" autocomplete="new-password"></label>
+            <label>Repeat passphrase<input name="passphrase2" type="password" autocomplete="new-password"></label>
+          </div>
+          <label class="check"><input type="checkbox" name="no_passphrase"> Store the .pfx without a passphrase (anyone who gets the file can sign as you)</label>
+        </fieldset>
+
+        <fieldset>
+          <legend>What the certificate may be used for</legend>
+          <p class="hint">Leave all unticked for the server's default: signing and encryption.</p>
+          <div class="checks">
+            <label class="check"><input type="checkbox" name="usage" value="digitalSignature"> Sign messages (digitalSignature)</label>
+            <label class="check"><input type="checkbox" name="usage" value="contentCommitment"> Non-repudiation (contentCommitment)</label>
+            <label class="check"><input type="checkbox" name="usage" value="keyEncipherment"> Encrypt to you (keyEncipherment)</label>
+            <label class="check"><input type="checkbox" name="usage" value="keyAgreement"> Key agreement (keyAgreement)</label>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>ACME account</legend>
+          <div class="grid">
+            <label>Contact address for account notices<input name="contact" type="email" autocomplete="off" placeholder="Optional"></label>
+          </div>
+          <label class="check"><input type="checkbox" name="agree_tos"> I agree to the terms of service of the CASTLE ACME server</label>
+        </fieldset>
+
+        <details class="more">
+          <summary>Testing and advanced options</summary>
+          <label class="check"><input type="checkbox" name="test"> Use the staging server (issues test certificates that mail clients do not trust)</label>
+          <label class="check"><input type="checkbox" name="dry_run"> Dry run: go through the challenge but store nothing</label>
+          <label class="check"><input type="checkbox" name="no_verify_ssl"> Do not verify the TLS certificate of the ACME and IMAP servers</label>
+          <div class="grid">
+            <label>Reuse an existing private key (path to a PEM file)<input name="key_path" autocomplete="off" placeholder="Generate a new key"></label>
+          </div>
+        </details>
+
+        <p class="form-error" id="request-error" role="alert" hidden></p>
+        <div class="form-actions">
+          <button type="submit" class="btn primary">Request certificate</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="view-activity" class="view" hidden>
+      <header class="view-head">
+        <h1 id="job-title">Activity</h1>
+        <div class="head-actions">
+          <button type="button" class="btn danger" id="job-cancel" hidden>Cancel</button>
+        </div>
+      </header>
+      <p id="job-status" class="job-status" role="status"></p>
+      <ol id="job-events" class="events"></ol>
+      <p id="job-empty" class="empty">Nothing has run yet. Requests, renewals and revocations show their progress here.</p>
+    </section>
+  </main>
+</div>
+
+<dialog id="revoke-dialog">
+  <form method="dialog" id="revoke-form">
+    <h2 id="revoke-title">Revoke certificate</h2>
+    <p id="revoke-text" class="hint"></p>
+    <div id="revoke-file-fields" class="stack" hidden>
+      <label>Certificate file (.pfx or .pem)<input name="cert_path" autocomplete="off" placeholder="/path/to/cert.pfx"></label>
+      <label>Private key file, for a .pem certificate<input name="key_path" autocomplete="off" placeholder="Optional"></label>
+      <label>Passphrase of the .pfx<input name="passphrase" type="password" autocomplete="off" placeholder="If it has one"></label>
+      <label class="check"><input type="checkbox" name="test"> The certificate came from the staging server</label>
+    </div>
+    <label>Reason<select name="reason">
+      <option value="unspecified">Unspecified</option>
+      <option value="keycompromise">The private key was compromised</option>
+      <option value="affiliationchanged">Affiliation changed</option>
+      <option value="superseded">Replaced by a newer certificate</option>
+      <option value="cessationofoperation">The address is no longer used</option>
+    </select></label>
+    <p class="form-error" id="revoke-error" role="alert" hidden></p>
+    <div class="form-actions">
+      <button type="button" class="btn" id="revoke-keep">Keep certificate</button>
+      <button type="submit" class="btn danger solid">Revoke certificate</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

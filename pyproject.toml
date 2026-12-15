@@ -45,6 +45,9 @@ classifiers = [
   "Topic :: Utilities"
 ]
 
+[project.optional-dependencies]
+desktop = ["pywebview"]
+
 [project.entry-points."certbot.plugins"]
 castle-interactive = "certbot_castle.plugins.interactive:Authenticator"
 castle-installer = "certbot_castle.plugins.installer:Installer"
@@ -55,6 +58,9 @@ castle-file = "certbot_castle.plugins.file:Authenticator"
 
 [tool.setuptools]
 include-package-data = true
+
+[tool.setuptools.package-data]
+"certbot_castle.gui" = ["static/*"]
 
 [tool.setuptools.dynamic]
 version = { attr = "certbot_castle._version.__version__" }

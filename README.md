@@ -23,6 +23,24 @@ pip3 install .
 
 These commands will install all necessary dependencies and required packages. Once the virtual environment is activated, you can proceed to use the client `cli.py`.
 
+## Graphical interface
+If you prefer not to use the command line, `gui.py` offers the same operations (request, renew and revoke) in a window:
+
+```bash
+pip3 install ".[desktop]"   # optional: adds pywebview for a native desktop window
+python3 gui.py
+```
+
+Without `pywebview`, or with `--browser`, the interface opens in your default browser instead. It shows the certificates stored in the configuration directory with their expiry, lets you download the PKCS12 (`.pfx`) container, and guides you through the challenge for the interactive, IMAP, Thunderbird and Outlook authenticators.
+
+```plaintext
+usage: gui.py [-h] [-c CONFIG_DIR] [-w WORK_DIR] [-l LOGS_DIR] [--port PORT] [--browser] [--no-open]
+```
+
+`gui.py` uses the same directories as `cli.py` (the current directory by default), so certificates obtained with either one appear in both. Run it from the source checkout, next to `cli.py`.
+
+The interface is served only on `127.0.0.1` and is reachable only through the one-time link printed at start-up. It runs the same code as `cli.py` on your computer: private keys, passphrases and mailbox passwords are never sent anywhere other than the mail and ACME servers you configure.
+
 ## How to use it
 The ACME Email S/MIME client, implemented in `cli.py`, utilizes the Certbot framework for managing ACME protocols. Although the official software lacks support for S/MIME certification, we've devised a workaround by bypassing certain procedures, primarily the Certificate Signature Request (CSR), to adhere to standard specifications.
 
@@ -37,7 +55,7 @@ usage: cli.py [-h] [-e EMAIL] [-t] [--dry-run] [-n] [-c CONFIG_DIR] [-w WORK_DIR
               [--usage {digitalSignature,contentCommitment,keyEncipherment,keyAgreement}] [--cert-path CERT_PATH]
               [--reason {unspecified,keycompromise,affiliationchanged,superseded,cessationofoperation}]
               [--key-path KEY_PATH] [--outlook] [--outlook-account OUTLOOK_ACCOUNT] [--tb] [--tb-unsafe]
-              [--tb-profile TB_PROFILE] [--tb-bin TB_BIN]
+              [--tb-profile TB_PROFILE] [--tb-bin TB_BIN] [--force] [--cert-name CERT_NAME]
               {cert,revoke,renew}
 
 Requests a S/MIME certificate
