@@ -28,7 +28,7 @@ ARG_DEFAULTS = dict(
     smtp_host=None, smtp_port=None, no_passphrase=False, passphrase=None,
     usage=None, cert_path=None, reason=None, key_path=None, outlook=False,
     outlook_account=None, tb=False, tb_unsafe=False, tb_profile=None,
-    tb_bin=None, file_validate=False,
+    tb_bin=None, file_validate=False, private_dir=None,
 )
 
 

@@ -67,9 +67,11 @@ def run(args):
             ca.ensure_root()
         for command in ca.trust_commands(remove=not trusted):
             print('$ ' + ' '.join(shlex.quote(part) for part in command))
-        ca.set_trust(trusted)
+        problems = ca.set_trust(trusted)[1]
         print('The development CA is %s on this computer. Restart open browsers.'
               % ('trusted' if trusted else 'no longer trusted'))
+        if problems:
+            raise DevCAError('\n'.join(problems))
 
 
 def main():

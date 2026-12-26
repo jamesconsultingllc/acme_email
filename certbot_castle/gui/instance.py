@@ -1,13 +1,15 @@
 """Keeps one interface running per link file, and lets the launchers find and stop it.
 
-The interface writes its sign-in link to a file that only the user can read,
-and holds a lock beside it for as long as it runs. Before a launcher opens
-that link or stops the interface, it checks that the server on that port
-really is the interface that wrote the link: the server answers a fresh
-challenge with an HMAC keyed with the secret, so the secret is never sent to
-a server that might be someone else's.
+The interface writes its address and a launcher key to a file that only the
+user can read, and holds a lock beside it for as long as it runs. Before a
+launcher uses that key, it checks that the server on that port really is the
+interface that wrote the file: the server answers a fresh challenge with an
+HMAC keyed with the key, so the key is never sent to a server that might be
+someone else's. The key opens nothing in a browser; it gets a new sign-in link,
+which works once, or stops the interface.
 
 Used by the launchers as ``python -m certbot_castle.gui.instance check|stop URL_FILE``.
+``check`` prints a new sign-in link when the interface runs.
 """
 
 import hashlib
@@ -22,7 +24,11 @@ import urllib.request
 import uuid
 
 COOKIE = 'acme_email_session'
-URL_RE = re.compile(r'http://127\.0\.0\.1:(\d+)/signin/([A-Za-z0-9_-]+)')
+KEY_HEADER = 'X-ACME-Email-Key'
+LAUNCHER_HEADER = 'X-ACME-Email-Launcher'
+# An interface from before an update, still running, wrote a /signin/ link that is
+# also its session cookie.
+URL_RE = re.compile(r'http://127\.0\.0\.1:(\d+)/(launcher|signin)/([A-Za-z0-9_-]+)')
 NONCE_RE = re.compile(r'[0-9a-f]{32}')
 
 STOPPED, BUSY, NOT_STOPPED = 0, 2, 3
@@ -88,20 +94,24 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 
-def _call(base, path, token=None, body=None):
+def _call(url, path, body=None):
+    """Call the interface that wrote url, with its key only when there is a body."""
+    port, kind, key = URL_RE.fullmatch(url).groups()
     headers = {}
-    if token:
-        headers['Cookie'] = '%s=%s' % (COOKIE, token)
     if body is not None:
         headers.update({'Content-Type': 'application/json', 'X-ACME-Email': '1'})
+        if kind == 'signin':
+            headers['Cookie'] = '%s=%s' % (COOKIE, key)
+        else:
+            headers[LAUNCHER_HEADER] = key
         body = json.dumps(body).encode('utf-8')
-    request = urllib.request.Request(base + path, data=body, headers=headers)
+    request = urllib.request.Request('http://127.0.0.1:%s%s' % (port, path), data=body, headers=headers)
     with _OPENER.open(request, timeout=5) as response:
         return json.loads(response.read().decode('utf-8'))
 
 
 def read_running(url_file):
-    """The link in url_file when the interface that wrote it answers; otherwise None."""
+    """The contents of url_file when the interface that wrote it answers; otherwise None."""
     try:
         with open(url_file, encoding='utf-8') as f:
             url = f.read().strip()
@@ -112,12 +122,24 @@ def read_running(url_file):
         return None
     nonce = uuid.uuid4().hex
     try:
-        answer = _call('http://127.0.0.1:%s' % match.group(1), '/api/hello/' + nonce).get('proof')
+        answer = _call(url, '/api/hello/' + nonce).get('proof')
     except Exception:  # pylint: disable=broad-except
         return None  # nothing there, or not this interface
-    if not isinstance(answer, str) or not hmac.compare_digest(answer, proof(match.group(2), nonce)):
+    if not isinstance(answer, str) or not hmac.compare_digest(answer, proof(match.group(3), nonce)):
         return None
     return url
+
+
+def sign_in_link(url_file):
+    """A new sign-in link from the interface that wrote url_file, or None."""
+    url = read_running(url_file)
+    if not url or URL_RE.fullmatch(url).group(2) == 'signin':
+        return url
+    try:
+        link = _call(url, '/api/link', {}).get('url')
+    except Exception:  # pylint: disable=broad-except
+        return None
+    return link if isinstance(link, str) else None
 
 
 def stop(url_file, timeout=30):
@@ -130,11 +152,9 @@ def stop(url_file, timeout=30):
     url = read_running(url_file)
     if not url:
         return STOPPED if lock_free(url_file) else NOT_STOPPED
-    match = URL_RE.fullmatch(url)
-    base, token = 'http://127.0.0.1:%s' % match.group(1), match.group(2)
     try:
         # Refused, atomically with starting jobs, while one runs.
-        _call(base, '/api/stop', token, dict(idle_only=True))
+        _call(url, '/api/stop', dict(idle_only=True))
     except urllib.error.HTTPError as e:
         return BUSY if e.code == 409 else NOT_STOPPED
     except Exception:  # pylint: disable=broad-except
@@ -168,10 +188,10 @@ def main(argv=None):
         return 64
     if args[0] == 'stop':
         return stop(args[1])
-    url = read_running(args[1])
-    if not url:
+    link = sign_in_link(args[1])
+    if not link:
         return 1
-    print(url)
+    print(link)
     return 0
 
 

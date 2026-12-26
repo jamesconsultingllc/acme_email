@@ -1,5 +1,6 @@
 """Stand-in for cli.py so the GUI can be tested without an ACME server."""
 import getpass
+import os
 
 from certbot import errors
 from certbot._internal.display import obj as display_obj
@@ -12,6 +13,10 @@ def process_args(args):
 
 def main(args, displayer=None):
     display_obj.set_display(displayer)
+    if args.command == 'revoke' and args.reason == 'keycompromise':
+        with open(os.path.join(args.private_dir, 'key.pem'), 'w', encoding='utf-8') as f:
+            f.write('secret')
+        getpass.getpass(args.private_dir)  # waits, until it is cancelled
     if args.command == 'revoke':
         display_util.notify('Revoked %s' % args.cert_path)
         return
