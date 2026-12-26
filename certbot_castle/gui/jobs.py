@@ -16,7 +16,7 @@ USAGES = ('digitalSignature', 'contentCommitment', 'keyEncipherment')
 REASONS = ('unspecified', 'keycompromise', 'affiliationchanged', 'superseded',
            'cessationofoperation')
 SMTP_METHODS = ('STARTTLS', 'SSL', 'plain')
-MAX_EVENTS = 5000
+MAX_EVENTS = 5000  # kept per job; the oldest log and output lines go first
 
 
 class JobError(Exception):
@@ -95,8 +95,9 @@ def build_job(payload, config_dir):
                         smtp_port=_port(payload, 'smtp_port', 'SMTP port'),
                         smtp_login=_text(payload, 'smtp_login'),
                         smtp_password=_secret(payload, 'smtp_password'))
-            smtp_method = _text(payload, 'smtp_method')
-            if smtp_method and smtp_method not in SMTP_METHODS:
+            # Never fall back to an unencrypted login: it has to be chosen.
+            smtp_method = _text(payload, 'smtp_method') or 'STARTTLS'
+            if smtp_method not in SMTP_METHODS:
                 raise JobError('Unknown SMTP method.')
             args['smtp_method'] = smtp_method
             for key, label in (('login', 'IMAP login'), ('password', 'IMAP password'),
@@ -122,8 +123,12 @@ def build_job(payload, config_dir):
         args['force'] = bool(payload.get('force'))
         name = _text(payload, 'cert_name')
         if name:
-            if not certs.find_certificate(config_dir, name):
+            cert = certs.find_certificate(config_dir, name)
+            if not cert:
                 raise JobError('No certificate named %s.' % name)
+            if cert['status'] == 'revoked':
+                raise JobError('%s was revoked, so it cannot be renewed. Request a new '
+                               'certificate instead.' % ', '.join(cert['emails']))
             args['cert_name'] = name
             title = 'Renew %s' % name
         else:
@@ -165,7 +170,8 @@ class Job:
         self.title = title
         self.status = 'running'
         self.error = None
-        self.events = []
+        self.events = []  # (number, event); numbers only grow, so pages can resume
+        self.next_event = 0
         self.pending_prompt = None
         self.started = time.time()
         self.finished = None
@@ -175,8 +181,21 @@ class Job:
 
     def add(self, event):
         with self.lock:
-            if len(self.events) < MAX_EVENTS:
-                self.events.append(event)
+            self.events.append((self.next_event, event))
+            self.next_event += 1
+            if len(self.events) > MAX_EVENTS:
+                self._drop_old_lines()
+
+    def _drop_old_lines(self):
+        """Make room, but never drop a question or its answer."""
+        excess = len(self.events) - MAX_EVENTS + MAX_EVENTS // 10
+        kept = []
+        for number, event in self.events:
+            if excess > 0 and event.get('type') in ('log', 'output'):
+                excess -= 1
+            else:
+                kept.append((number, event))
+        self.events = kept
 
     def snapshot(self, since=0):
         with self.lock:
@@ -184,10 +203,11 @@ class Job:
                         status=self.status, error=self.error,
                         pending_prompt=self.pending_prompt,
                         started=self.started, finished=self.finished,
-                        next=len(self.events), events=self.events[since:])
+                        next=self.next_event,
+                        events=[event for number, event in self.events if number >= since])
 
     def summary(self):
-        data = self.snapshot(since=len(self.events))
+        data = self.snapshot(since=self.next_event)
         del data['events']
         return data
 

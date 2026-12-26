@@ -82,6 +82,11 @@ def open_browser(url):
         webbrowser.open(url)
 
 
+def print_links(app):
+    for _ in sys.stdin:
+        print(app.new_link())
+
+
 def wait_until_stopped(app):
     # Wake up regularly so that Ctrl+C still works on Windows.
     while not app.stopping.wait(1):
@@ -98,7 +103,7 @@ def open_window(app):
         webview.settings['ALLOW_DOWNLOADS'] = True
     except (AttributeError, KeyError, TypeError):
         pass
-    window = webview.create_window('ACME Email S/MIME', app.entry_url, width=1120, height=800,
+    window = webview.create_window('ACME Email S/MIME', app.new_link(), width=1120, height=800,
                                    min_size=(720, 560))
     threading.Thread(target=lambda: (app.stopping.wait(), window.destroy()), daemon=True).start()
     webview.start()
@@ -122,7 +127,7 @@ def run_tray(app):
         from certbot_castle.gui.server import STATIC_DIR
         image = Image.open(os.path.join(STATIC_DIR, 'icon.png'))
         icon = pystray.Icon('acme-email', image, 'ACME Email S/MIME', pystray.Menu(
-            pystray.MenuItem('Open ACME Email', lambda: open_browser(app.entry_url), default=True),
+            pystray.MenuItem('Open ACME Email', lambda: open_browser(app.new_link()), default=True),
             pystray.MenuItem('Stop', app.stopping.set)))
         icon.run(setup=watch)
     except Exception as e:  # pylint: disable=broad-except
@@ -154,14 +159,14 @@ def main():
     if args.log_file:
         print('ACME Email S/MIME is running at %s' % app.url)
     else:
-        print('ACME Email S/MIME interface: %s' % app.entry_url)
+        print('ACME Email S/MIME interface: %s' % app.new_link())
     print('Certificates are stored in %s' % app.config_dir)
     if args.url_file:
-        instance.write_private_file(args.url_file, app.entry_url)
+        instance.write_private_file(args.url_file, app.launcher_url)
     try:
         if args.tray:
             if not args.no_open:
-                open_browser(app.entry_url)
+                open_browser(app.new_link())
             if not run_tray(app):
                 wait_until_stopped(app)
             return 0
@@ -170,15 +175,18 @@ def main():
         if not args.no_open:
             if not args.browser:
                 print('pywebview is not installed; opening the default browser instead.')
-            open_browser(app.entry_url)
+            open_browser(app.new_link())
         print('Press Ctrl+C or use the Stop button in the page to stop.')
+        if not args.log_file and sys.stdin and sys.stdin.isatty():
+            print('Each link works once. Press Enter for a new one.')
+            threading.Thread(target=print_links, args=(app,), daemon=True).start()
         wait_until_stopped(app)
     except KeyboardInterrupt:
         pass
     finally:
         app.close()
         if args.url_file:
-            instance.remove_url_file(args.url_file, app.entry_url)
+            instance.remove_url_file(args.url_file, app.launcher_url)
         # Released only now, so no other interface can take over the link file earlier.
         if held:
             held.close()

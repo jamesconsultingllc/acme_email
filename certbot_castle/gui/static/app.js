@@ -19,10 +19,27 @@
     return el;
   }
 
+  // The sign-in link leaves a key after the #. It is kept in storage that only
+  // this address and port can read, unlike the cookie, and goes in every request.
+  var KEY = 'acme-email-key';
+  var pageKey = '';
+  var signIn = /^#key=([A-Za-z0-9_-]+)$/.exec(location.hash);
+  if (signIn) {
+    pageKey = signIn[1];
+    try { localStorage.setItem(KEY, pageKey); } catch (e) { /* this tab still has it */ }
+    history.replaceState(null, '', location.pathname);
+  }
+
+  function currentKey() {
+    // Another tab may have signed in again since.
+    try { return localStorage.getItem(KEY) || pageKey; } catch (e) { return pageKey; }
+  }
+
   function request(method, path, body) {
-    var options = { method: method, credentials: 'same-origin', headers: {} };
+    var options = { method: method, credentials: 'same-origin', headers: { 'X-ACME-Email-Key': currentKey() } };
     if (method === 'POST') {
-      options.headers = { 'Content-Type': 'application/json', 'X-ACME-Email': '1' };
+      options.headers['Content-Type'] = 'application/json';
+      options.headers['X-ACME-Email'] = '1';
       options.body = JSON.stringify(body || {});
     }
     return fetch(path, options).then(function (response) {
@@ -35,6 +52,18 @@
       error.offline = true;
       throw error;
     });
+  }
+
+  function downloadButton(label, path, name) {
+    // A plain link cannot send the key, so ask for a link that works once.
+    return h('button', { type: 'button', class: 'btn', text: label, onclick: function () {
+      request('POST', '/api/download', { path: path }).then(function (data) {
+        var link = h('a', { href: data.url, download: name });
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      }).catch(function (e) { window.alert(e.message); });
+    } });
   }
 
   function showError(el, message) {
@@ -113,11 +142,11 @@
 
     var actions = h('div', { class: 'cert-actions' });
     if (cert.has_pfx) {
-      actions.appendChild(h('a', { class: 'btn', text: 'Download .pfx',
-        href: '/api/certificates/' + encodeURIComponent(cert.name) + '/pfx', download: cert.name + '.pfx' }));
+      actions.appendChild(downloadButton('Download .pfx',
+        '/api/certificates/' + encodeURIComponent(cert.name) + '/pfx', cert.name + '.pfx'));
     }
-    actions.appendChild(h('a', { class: 'btn', text: 'Download public certificate (.cer)',
-      href: '/api/certificates/' + encodeURIComponent(cert.name) + '/cer', download: cert.name + '.cer' }));
+    actions.appendChild(downloadButton('Download public certificate (.cer)',
+      '/api/certificates/' + encodeURIComponent(cert.name) + '/cer', cert.name + '.cer'));
     if (cert.status !== 'revoked') {
       actions.appendChild(h('button', { type: 'button', class: 'btn', text: 'Renew now',
         onclick: function () { startJob({ command: 'renew', cert_name: cert.name, force: true }); } }));
@@ -247,6 +276,7 @@
     button.disabled = true;
     devAction(action, {}, $('dev-page-error')).then(function (data) {
       button.disabled = false;
+      if (data && data.problems.length) showError($('dev-page-error'), data.problems.join('\n'));
       if (!data || !data.commands.length) return;
       var panel = $('dev-ca');
       panel.appendChild(h('p', { text: 'This needs administrator rights. Run these commands in a terminal, then check again:' }));
@@ -270,7 +300,7 @@
     actions.appendChild(h('button', { type: 'button', class: ca.trusted ? 'btn' : 'btn primary',
       text: ca.trusted ? 'Stop trusting' : 'Trust on this computer',
       onclick: function (e) { setTrust(ca.trusted ? 'untrust' : 'trust', e.currentTarget); } }));
-    if (ca.exists) actions.appendChild(h('a', { class: 'btn', href: '/api/dev/root', download: 'rootCA.crt', text: 'Download root certificate' }));
+    if (ca.exists) actions.appendChild(downloadButton('Download root certificate', '/api/dev/root', 'rootCA.crt'));
     panel.appendChild(actions);
     if (ca.exists) {
       var facts = h('dl', { class: 'facts' });
@@ -289,8 +319,8 @@
     var actions = h('div', { class: 'cert-actions' });
     if (cert.status !== 'unreadable') {
       card.appendChild(lifeBar(cert));
-      actions.appendChild(h('a', { class: 'btn', text: 'Download .pfx', download: cert.id + '.pfx',
-        href: '/api/dev/' + encodeURIComponent(cert.id) + '/pfx' }));
+      actions.appendChild(downloadButton('Download .pfx',
+        '/api/dev/' + encodeURIComponent(cert.id) + '/pfx', cert.id + '.pfx'));
       actions.appendChild(h('button', { type: 'button', class: 'btn', text: 'Renew', onclick: function () {
         if (!cert.pfx_passphrase) return devAction('create', { names: cert.names }, $('dev-page-error'));
         // The passphrase is not stored, so it has to be entered again.

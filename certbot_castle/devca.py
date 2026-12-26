@@ -10,6 +10,7 @@ the root, so the key is kept in a per-user directory and never leaves it.
 """
 
 import base64
+import contextlib
 import datetime
 import getpass
 import glob
@@ -24,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -35,6 +37,7 @@ CA_YEARS = 10
 # Apple platforms reject TLS certificates valid for longer than this.
 MAX_DAYS = 825
 RENEW_BEFORE_DAYS = 30
+LOCK_TIMEOUT = 30  # seconds to wait for another process using the same CA
 
 _LABEL = re.compile(r'^(?!-)[a-z0-9_-]{1,63}(?<!-)$')
 _CERT_ID = re.compile(r'^[a-z0-9_][a-z0-9._-]*$')
@@ -85,6 +88,21 @@ def _write(path, data, mode=0o600):
     except BaseException:
         os.unlink(temp)
         raise
+
+
+def _try_lock(f):
+    """Lock an open file without waiting. The system releases it if the process dies."""
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
 
 
 def _read(path):
@@ -162,7 +180,22 @@ class DevCA:
         self.root_path = os.path.join(self.dir, 'rootCA.pem')
         self.root_key_path = os.path.join(self.dir, 'rootCA-key.pem')
         self.certs_dir = os.path.join(self.dir, 'certs')
+        self.lock_path = os.path.join(self.dir, '.lock')
         self._lock = threading.Lock()
+
+    @contextlib.contextmanager
+    def _exclusive(self):
+        """Keep other threads, and other processes such as devcert.py, from changing the CA."""
+        with self._lock:
+            os.makedirs(self.dir, mode=0o700, exist_ok=True)
+            with open(self.lock_path, 'a+b') as f:
+                deadline = time.monotonic() + LOCK_TIMEOUT
+                while not _try_lock(f):
+                    if time.monotonic() >= deadline:
+                        raise DevCAError('Another program is using the development CA in %s. '
+                                         'Try again when it has finished.' % self.dir)
+                    time.sleep(0.05)
+                yield  # closing the file releases the lock
 
     # -- root ----------------------------------------------------------
     def exists(self):
@@ -175,10 +208,11 @@ class DevCA:
         return x509.load_pem_x509_certificate(_read(self.root_path))
 
     def ensure_root(self):
-        with self._lock:
+        with self._exclusive():
             return self._ensure_root()
 
     def _ensure_root(self):
+        """Call inside _exclusive()."""
         has_cert, has_key = self.exists(), os.path.isfile(self.root_key_path)
         if has_cert != has_key:
             # Silently replacing half a CA would orphan the trusted root.
@@ -187,7 +221,6 @@ class DevCA:
         if has_cert:
             return self.root()
 
-        os.makedirs(self.dir, mode=0o700, exist_ok=True)
         key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
         owner = '%s@%s' % (getpass.getuser(), socket.gethostname())
         name = x509.Name([
@@ -225,14 +258,24 @@ class DevCA:
         except (OSError, ValueError):
             return None
 
+    def _ids(self):
+        if not os.path.isdir(self.certs_dir):
+            return []
+        return [cert_id for cert_id in sorted(os.listdir(self.certs_dir))
+                if _CERT_ID.match(cert_id) and os.path.isdir(os.path.join(self.certs_dir, cert_id))]
+
     def _pick_id(self, names):
         """Reuse the directory of a certificate for the same names, else a new one."""
+        for cert_id in self._ids():
+            # The names may be in another order than when the directory was named.
+            cert = self._load(cert_id)
+            if cert is not None and set(_cert_names(cert)) == set(names):
+                return cert_id
         base = re.sub(r'[^a-z0-9._-]', '-', names[0].replace('*', '_wildcard')).lstrip('.-')
         base = base or 'ipv6'
         cert_id, number = base, 1
         while os.path.exists(self._path(cert_id)):
-            cert = self._load(cert_id)
-            if cert is None or set(_cert_names(cert)) == set(names):
+            if self._load(cert_id) is None:  # damaged, so there is nothing to keep
                 return cert_id
             number += 1
             cert_id = '%s-%d' % (base, number)
@@ -243,7 +286,7 @@ class DevCA:
         names = parse_names(names)
         if not 1 <= days <= MAX_DAYS:
             raise DevCAError('The lifetime must be between 1 and %d days.' % MAX_DAYS)
-        with self._lock:
+        with self._exclusive():
             root = self._ensure_root()
             root_key = serialization.load_pem_private_key(_read(self.root_key_path), password=None)
             now = _now()
@@ -321,16 +364,15 @@ class DevCA:
         return entry
 
     def list(self):
-        if not os.path.isdir(self.certs_dir):
-            return []
-        entries = [self.get(cert_id) for cert_id in sorted(os.listdir(self.certs_dir))
-                   if _CERT_ID.match(cert_id) and os.path.isdir(os.path.join(self.certs_dir, cert_id))]
+        entries = [self.get(cert_id) for cert_id in self._ids()]
         return sorted(entries, key=lambda e: e.get('not_after') or '')
 
     def delete(self, cert_id):
-        with self._lock:
-            path = self._path(cert_id)
-            if not os.path.isdir(path):
+        path = self._path(cert_id)
+        if not os.path.isdir(path):
+            raise DevCAError('No such certificate.')
+        with self._exclusive():
+            if not os.path.isdir(path):  # deleted while waiting
                 raise DevCAError('No such certificate.')
             shutil.rmtree(path)
 
@@ -386,34 +428,49 @@ class DevCA:
     def set_trust(self, trusted=True, interactive=True):
         """Add the root to the trust stores, or remove it.
 
-        Returns the commands left for the user to run, which happens on Linux
-        when sudo is needed and there is no terminal to ask on.
+        Returns ``(commands, problems)``: the commands left for the user to run,
+        which happens on Linux when sudo is needed and there is no terminal to
+        ask on, and a message for each browser database that was not changed.
         """
         if trusted:
             self.ensure_root()
         commands = self.trust_commands(remove=not trusted)
         if commands[0][0] == 'sudo' and not interactive:
-            self._set_nss_trust(trusted)
-            return commands if self.is_trusted() != trusted else []
+            problems = self._set_nss_trust(trusted)
+            return (commands if self.is_trusted() != trusted else []), problems
         if self.is_trusted() != trusted:
             for command in commands:
                 ok, output = _run(command, capture=not interactive)
                 if not ok:
                     raise DevCAError('The trust store was not changed: %s'
                                      % (output or '%s failed.' % command[0]))
-        self._set_nss_trust(trusted)
-        return []
+        return [], self._set_nss_trust(trusted)
 
     def _set_nss_trust(self, trusted):
-        """Chrome and Firefox on Linux keep their own list of roots."""
+        """Chrome and Firefox on Linux keep their own list of roots.
+
+        Returns a message for each database that is not in the wanted state afterwards.
+        """
         if not sys.platform.startswith('linux') or not shutil.which('certutil'):
-            return
+            return []
         name = self._anchor_name(self.root())
+        problems = []
         for database in nss_databases():
-            _run(['certutil', '-D', '-d', 'sql:' + database, '-n', name])
-            if trusted:
-                _run(['certutil', '-A', '-d', 'sql:' + database, '-t', 'C,,', '-n', name,
-                      '-i', self.root_path])
+            output = ''
+            present, trusts, error = _nss_state(database, name)
+            if error is None and (trusts if trusted else not present):
+                continue
+            if present:
+                output = _run(['certutil', '-D', '-d', 'sql:' + database, '-n', name])[1]
+            if trusted and error is None:
+                output = _run(['certutil', '-A', '-d', 'sql:' + database, '-t', 'C,,', '-n', name,
+                               '-i', self.root_path])[1]
+            if error is None:
+                present, trusts, error = _nss_state(database, name)
+            if error is not None or (not trusts if trusted else present):
+                problems.append('The browser database in %s was not changed: %s' % (
+                    database, error or output or 'certutil failed.'))
+        return problems
 
     def state(self):
         root = self.root()
@@ -421,6 +478,19 @@ class DevCA:
                     root_path=self.root_path,
                     root_not_after=_utc(root, 'not_valid_after').isoformat() if root else None,
                     root_fingerprint=root.fingerprint(hashes.SHA256()).hex() if root else None)
+
+
+def _nss_state(database, name):
+    """Return (present, trusted for sites, error) for a certificate in a browser database."""
+    ok, output = _run(['certutil', '-L', '-d', 'sql:' + database])
+    if not ok:
+        return False, False, output or 'certutil failed.'
+    for line in output.splitlines():
+        # "<name>    <trust flags>", with flags such as "C,,"
+        parts = line.rsplit(None, 1)
+        if len(parts) == 2 and parts[0].strip() == name:
+            return True, 'C' in parts[1].split(',')[0], None
+    return False, False, None
 
 
 def nss_databases():

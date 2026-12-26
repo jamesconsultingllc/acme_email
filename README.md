@@ -106,7 +106,7 @@ usage: gui.py [-h] [-c CONFIG_DIR] [-w WORK_DIR] [-l LOGS_DIR] [--ca-dir CA_DIR]
 
 `--tray` runs it in the background with the icon described above; it needs `pip3 install ".[tray]"`. `gui.py` uses the same directories as `cli.py` (the current directory by default), so certificates obtained with either one appear in both. Run it from the source checkout, next to `cli.py`. When you start it by hand, a folder chosen under **Certificate folder** applies only until it stops; next time, pass the new folder with `-c`.
 
-The interface is served only on `127.0.0.1` and is reachable only through the secret sign-in link, which changes every time it starts. When you start it by hand it prints the link; the launchers pass it to your browser. It runs the same code as `cli.py` on your computer: private keys, passphrases and mailbox passwords are never sent anywhere other than the mail and ACME servers you configure.
+The interface is served only on `127.0.0.1` and is reachable only through a secret sign-in link that works once. When you start it by hand it prints a link, and another each time you press Enter; the launchers pass a new one to your browser each time you open the interface. Bookmarking the page works only until the interface stops. It runs the same code as `cli.py` on your computer: private keys, passphrases and mailbox passwords are never sent anywhere other than the mail and ACME servers you configure.
 
 ## Certificates for local development
 `devcert.py` creates TLS certificates for sites you run on your own computer. It is separate from the S/MIME client and contacts no server: a certificate authority (CA) of your own signs the certificates, so they work for names no public CA accepts, such as `localhost`, `127.0.0.1` or `myapp.test`.
@@ -117,7 +117,7 @@ python3 devcert.py create localhost 127.0.0.1 ::1 '*.myapp.test'
 python3 devcert.py list
 ```
 
-Each certificate comes as `fullchain.pem` and `key.pem`, and as `cert.pfx`. Running `create` again with the same names renews it in place. `untrust` removes the CA from the trust store. The same functions are under *Local development* in the graphical interface.
+Each certificate comes as `fullchain.pem` and `key.pem`, and as `cert.pfx`. Running `create` again with the same names, in any order, renews it in place. `untrust` removes the CA from the trust store. The same functions are under *Local development* in the graphical interface.
 
 For ASP.NET Core, point Kestrel at the files:
 
@@ -235,6 +235,8 @@ No other extensions are allowed in the CSR. Any CSR with extensions different fr
 
 If `--key-path` is used for the `cert` command, the new certificate will contain the same public key corresponding to the specified private key. This is useful for renewals with the same public key.
 
+`renew` skips certificates that were revoked in the graphical interface, unless you name one with `--cert-name`. It ends with an error, and a non-zero exit code, when any certificate could not be renewed.
+
 ### PKCS#12 certificate
 
 After a successful request, the certificate and private key are packaged into a PKCS#12 (`.p12`/`.pfx`) file. Protect this file with a passphrase; use `--passphrase` to provide one non-interactively.
@@ -265,6 +267,7 @@ Explanation of parameters:
 
 Notes:
 1. If SMTP credentials are not provided, the IMAP credentials for the SMTP client will be used.
+1. Always pass `--smtp-method` with `cli.py`: without it, the mailbox password is sent unencrypted. The graphical interface uses STARTTLS unless you choose otherwise.
 2. This authenticator works with "normal" email accounts and does not support OAuth login (e.g., Gmail).
 3. The ACME messages are retrieved from the INBOX. Ensure correct spam filtering or pre-filtering rules are in place.
 4. If issues arise, consider using the interactive authenticator.

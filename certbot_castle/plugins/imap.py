@@ -57,7 +57,7 @@ class Authenticator(common.Plugin, interfaces.Authenticator, metaclass=abc.ABCMe
     def _connect_smtp(self, context):
         method = self.conf('smtp-method')
         smtp_server = self.conf('smtp-host') if self.conf('smtp-host') else self.conf('host')
-        port = self.conf('smtp-port') if self.conf('smtp-port') else self.conf('port')
+        port = self.conf('smtp-port')  # by default the usual port for the method
         login = self.conf('smtp-login') if self.conf('smtp-login') else self.conf('login')
         password = self.conf('smtp-password') if self.conf('smtp-password') else self.conf('password')
         if (method == 'STARTTLS'):

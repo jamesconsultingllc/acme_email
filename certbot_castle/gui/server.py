@@ -1,10 +1,20 @@
 """Loopback HTTP server behind the ACME Email S/MIME interface.
 
-Only this machine can reach it: the socket is bound to 127.0.0.1, every
-request must carry the session cookie handed out through the sign-in link,
-the Host header must name the loopback address (DNS rebinding), and writes
-need a custom header that browsers will not send cross-site. The one
-exception is the launchers' challenge, which reveals nothing about the secret.
+Only this machine can reach it: the socket is bound to 127.0.0.1, the Host
+header must name the loopback address (DNS rebinding), and writes need a custom
+header that browsers will not send cross-site. Four secrets, new at each start,
+decide who gets in:
+
+* A sign-in link works once. It gives the browser the next two.
+* The session cookie is needed for everything the browser loads. Browsers send
+  cookies to every port of 127.0.0.1, so another local server could see it.
+* The page key is therefore needed as well for everything under /api/. The page
+  keeps it in storage that belongs to this port only and sends it in a header.
+  Downloads, which cannot carry a header, use a link that works once.
+* The launcher key stays in a file that only the user can read. It is never
+  given to a browser, and only opens new sign-in links and stops the interface.
+
+The launchers' challenge needs none of them and reveals nothing about them.
 """
 
 import hmac
@@ -15,6 +25,7 @@ import secrets
 import shlex
 import sys
 import threading
+import time
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -22,7 +33,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from certbot_castle import __version__
 from certbot_castle.devca import DevCA, DevCAError
 from certbot_castle.gui import certs, folders, instance
-from certbot_castle.gui.instance import COOKIE
+from certbot_castle.gui.instance import COOKIE, KEY_HEADER, LAUNCHER_HEADER
 from certbot_castle.gui.jobs import JobError, JobManager, build_job
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static')
@@ -35,7 +46,14 @@ STATIC = {
 }
 SIGNIN = '/signin/'
 HELLO = '/api/hello/'
+DOWNLOAD = '/download/'
+MAX_LINKS = 50  # unused sign-in links that stay valid
+DOWNLOAD_SECONDS = 60
 MAX_BODY = 1 << 20
+
+
+class NotFound(Exception):
+    """There is nothing to serve; the message is shown to the user."""
 
 
 class App:
@@ -60,7 +78,12 @@ class App:
         if os.environ.get('SystemRoot'):
             self.protected.append((os.environ['SystemRoot'], 'Choose a folder outside the Windows folder.'))
         self.folder_lock = threading.Lock()
-        self.token = secrets.token_urlsafe(32)
+        self.launcher_key = secrets.token_urlsafe(32)
+        self.session = secrets.token_urlsafe(32)
+        self.page_key = secrets.token_urlsafe(32)
+        self._links = []
+        self._downloads = {}
+        self._link_lock = threading.Lock()
         self.stopping = threading.Event()  # set when the user asks the interface to stop
         self.jobs = JobManager(self.dirs, worker_cmd=worker_cmd)
         self.httpd = ThreadingHTTPServer(('127.0.0.1', port), _make_handler(self))
@@ -72,10 +95,72 @@ class App:
         return 'http://127.0.0.1:%d/' % self.port
 
     @property
-    def entry_url(self):
-        """Link that signs the browser in. The token is in the path, not the
+    def launcher_url(self):
+        """What the launchers' private file holds. It opens nothing in a browser."""
+        return '%slauncher/%s' % (self.url, self.launcher_key)
+
+    def new_link(self):
+        """Link that signs a browser in, once. The token is in the path, not the
         query, because Windows drops query strings when explorer.exe opens a link."""
-        return '%ssignin/%s' % (self.url, self.token)
+        token = secrets.token_urlsafe(32)
+        with self._link_lock:
+            self._links.append(token)
+            del self._links[:-MAX_LINKS]
+        return '%ssignin/%s' % (self.url, token)
+
+    def use_link(self, token):
+        """True when the token is from an unused sign-in link, which is now used."""
+        with self._link_lock:
+            for link in self._links:
+                if _same(token, link):
+                    self._links.remove(link)
+                    return True
+        return False
+
+    def offer_download(self, file):
+        """Path under which the page can fetch the file, once and soon."""
+        ticket = secrets.token_urlsafe(32)
+        now = time.monotonic()
+        with self._link_lock:
+            self._downloads = {t: d for t, d in self._downloads.items() if d[0] > now}
+            self._downloads[ticket] = (now + DOWNLOAD_SECONDS, file)
+        return DOWNLOAD + ticket
+
+    def take_download(self, ticket):
+        with self._link_lock:
+            expires, file = self._downloads.pop(ticket, (0, None))
+        return file if expires > time.monotonic() else None
+
+    def find_file(self, path):
+        """``(data, file name, content type)`` for a download path, or NotFound."""
+        parts = [unquote(p) for p in path.split('/')[1:]]
+        if parts == ['api', 'dev', 'root']:
+            # Only the certificate; the root key is never served.
+            if not self.devca.exists():
+                raise NotFound('There is no development CA yet.')
+            return _read_file(self.devca.root_path), 'rootCA.crt', 'application/x-x509-ca-cert'
+        if len(parts) == 4 and parts[:2] == ['api', 'dev'] and parts[3] == 'pfx':
+            try:
+                cert = self.devca.get(parts[2])
+            except DevCAError as e:
+                raise NotFound(str(e))
+            return _read_file(cert['pfx_path']), '%s.pfx' % cert['id'], 'application/x-pkcs12'
+        if len(parts) == 4 and parts[:2] == ['api', 'certificates'] and parts[3] in ('pfx', 'cer'):
+            name = parts[2]
+            # Only names of known lineages are accepted, never a raw path.
+            if not certs.find_certificate(self.config_dir, name):
+                raise NotFound('No such certificate.')
+            if parts[3] == 'pfx':
+                pfx = certs.latest_pfx(self.config_dir, name)
+                if not pfx:
+                    raise NotFound('No .pfx file has been generated for this certificate.')
+                return _read_file(pfx), '%s.pfx' % name, 'application/x-pkcs12'
+            # Re-encoded from the parsed certificate, so only public data can leave.
+            data = certs.public_certificate_der(self.config_dir, name)
+            if data is None:
+                raise NotFound('No such certificate.')
+            return data, '%s.cer' % name, 'application/pkix-cert'
+        raise NotFound('Not found.')
 
     def serve_in_thread(self):
         thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -131,6 +216,18 @@ class App:
             raise JobError('Could not switch to %s: %s' % (new, e))
         self.dirs.update(new_dirs)  # shared with the job manager
         self.config_dir = new
+
+
+def _same(given, secret):
+    return hmac.compare_digest((given or '').encode('utf-8'), secret.encode('ascii'))
+
+
+def _read_file(path):
+    try:
+        with open(path, 'rb') as f:
+            return f.read()
+    except OSError:
+        raise NotFound('The file is missing.')
 
 
 def _read_text(path):
@@ -199,7 +296,17 @@ def _make_handler(app):
             except cookies.CookieError:
                 return False
             morsel = jar.get(COOKIE)
-            return bool(morsel) and hmac.compare_digest(morsel.value, app.token)
+            return bool(morsel) and _same(morsel.value, app.session)
+
+        def _from_page(self):
+            return self._signed_in() and _same(self.headers.get(KEY_HEADER), app.page_key)
+
+        def _refuse(self, path):
+            message = ('Open ACME Email again from its shortcut or launcher, or use an unused '
+                       'link from the window where it was started.')
+            if path.startswith('/api/'):
+                return self._error(403, message)  # the page shows it
+            return self._send(403, message.encode('ascii'), 'text/plain')
 
         def _read_body(self):
             """Always consume the body so it is not parsed as the next request."""
@@ -235,22 +342,30 @@ def _make_handler(app):
                 nonce = path[len(HELLO):]
                 if not instance.NONCE_RE.fullmatch(nonce):
                     return self._error(400, 'Malformed request.')
-                return self._json(dict(proof=instance.proof(app.token, nonce)))
+                return self._json(dict(proof=instance.proof(app.launcher_key, nonce)))
             if path.startswith(SIGNIN):
-                token = path[len(SIGNIN):].encode('utf-8')
-                if not hmac.compare_digest(token, app.token.encode('ascii')):
-                    return self._send(403, b'This link is no longer valid.', 'text/plain')
-                cookie = '%s=%s; Path=/; HttpOnly; SameSite=Strict' % (COOKIE, app.token)
-                return self._send(303, headers=[('Location', '/'), ('Set-Cookie', cookie)])
+                if not app.use_link(path[len(SIGNIN):]):
+                    if self._signed_in():  # reloaded, or reached with the Back button
+                        return self._send(303, headers=[('Location', '/')])
+                    return self._refuse(path)
+                cookie = '%s=%s; Path=/; HttpOnly; SameSite=Strict' % (COOKIE, app.session)
+                # The part after # is not sent to any server. The page removes it at once.
+                return self._send(303, headers=[('Location', '/#key=' + app.page_key),
+                                                ('Set-Cookie', cookie)])
             if not self._signed_in():
-                return self._send(
-                    403, b'Open ACME Email from its shortcut or launcher, or use the link printed '
-                         b'when it started.', 'text/plain')
+                return self._refuse(path)
 
             if path in STATIC:
                 name, content_type = STATIC[path]
                 with open(os.path.join(STATIC_DIR, name), 'rb') as f:
                     return self._send(200, f.read(), content_type)
+            if path.startswith(DOWNLOAD):
+                file = app.take_download(path[len(DOWNLOAD):])
+                if not file:
+                    return self._send(404, b'This download has expired. Start it again.', 'text/plain')
+                return self._send_file(*file)
+            if not self._from_page():
+                return self._refuse(path)
             if path == '/api/state':
                 return self._json(app.state())
             if path == '/api/certificates':
@@ -258,23 +373,8 @@ def _make_handler(app):
 
             if path == '/api/dev':
                 return self._json(dict(ca=app.devca.state(), certificates=app.devca.list()))
-            if path == '/api/dev/root':
-                # Only the certificate; the root key is never served.
-                if not app.devca.exists():
-                    return self._error(404, 'There is no development CA yet.')
-                return self._download(app.devca.root_path, 'rootCA.crt', 'application/x-x509-ca-cert')
 
             parts = [unquote(p) for p in path.split('/')[1:]]
-            if len(parts) == 4 and parts[:2] == ['api', 'dev'] and parts[3] == 'pfx':
-                try:
-                    cert = app.devca.get(parts[2])
-                except DevCAError as e:
-                    return self._error(404, str(e))
-                return self._download(cert['pfx_path'], '%s.pfx' % cert['id'], 'application/x-pkcs12')
-            if len(parts) == 4 and parts[:2] == ['api', 'certificates'] and parts[3] == 'pfx':
-                return self._download_pfx(parts[2])
-            if len(parts) == 4 and parts[:2] == ['api', 'certificates'] and parts[3] == 'cer':
-                return self._download_cer(parts[2])
             if len(parts) == 3 and parts[:2] == ['api', 'jobs']:
                 job = app.jobs.get(parts[2])
                 if not job:
@@ -282,23 +382,6 @@ def _make_handler(app):
                 since = parse_qs(url.query).get('since', ['0'])[0]
                 return self._json(job.snapshot(int(since) if since.isdigit() else 0))
             return self._error(404, 'Not found.')
-
-        def _download_pfx(self, name):
-            # Only names of known lineages are accepted, never a raw path.
-            if not certs.find_certificate(app.config_dir, name):
-                return self._error(404, 'No such certificate.')
-            path = certs.latest_pfx(app.config_dir, name)
-            if not path:
-                return self._error(404, 'No .pfx file has been generated for this certificate.')
-            return self._download(path, '%s.pfx' % name, 'application/x-pkcs12')
-
-        def _download(self, path, filename, content_type):
-            try:
-                with open(path, 'rb') as f:
-                    data = f.read()
-            except OSError:
-                return self._error(404, 'The file is missing.')
-            return self._send_file(data, filename, content_type)
 
         def _send_file(self, data, filename, content_type):
             return self._send(200, data, content_type, headers=[
@@ -316,33 +399,37 @@ def _make_handler(app):
                 app.devca.delete(str(payload.get('id')))
                 return self._json(dict(ok=True))
             if action in ('trust', 'untrust'):
-                commands = app.devca.set_trust(action == 'trust', interactive=False)
-                return self._json(dict(commands=[
+                commands, problems = app.devca.set_trust(action == 'trust', interactive=False)
+                return self._json(dict(problems=problems, commands=[
                     ' '.join(shlex.quote(part) for part in command) for command in commands]))
             return self._error(404, 'Not found.')
 
-        def _download_cer(self, name):
-            # Re-encoded from the parsed certificate, so only public data can leave.
-            data = certs.public_certificate_der(app.config_dir, name)
-            if data is None:
-                return self._error(404, 'No such certificate.')
-            return self._send_file(data, '%s.cer' % name, 'application/pkix-cert')
-
         def do_POST(self):  # pylint: disable=invalid-name
             raw = self._read_body()
-            if not self._host_ok() or not self._signed_in():
+            path = urlsplit(self.path).path
+            launcher = (path in ('/api/link', '/api/stop')
+                        and _same(self.headers.get(LAUNCHER_HEADER), app.launcher_key))
+            if not self._host_ok():
                 return self._send(403, b'Forbidden', 'text/plain')
+            if not launcher and not self._from_page():
+                return self._refuse(path)
             origin = self.headers.get('Origin')
             if origin and origin not in ('http://127.0.0.1:%d' % app.port,
                                          'http://localhost:%d' % app.port):
                 return self._send(403, b'Forbidden', 'text/plain')
             if self.headers.get('X-ACME-Email') != '1':
                 return self._send(403, b'Forbidden', 'text/plain')
-            parts = urlsplit(self.path).path.split('/')[1:]
+            parts = path.split('/')[1:]
             try:
                 payload = self._parse(raw)
                 if len(parts) == 3 and parts[:2] == ['api', 'dev']:
                     return self._dev_action(parts[2], payload)
+                if parts == ['api', 'link'] and launcher:
+                    return self._json(dict(url=app.new_link()))
+                if parts == ['api', 'download']:
+                    # Found now, so that the page can show an error.
+                    return self._json(dict(url=app.offer_download(
+                        app.find_file(str(payload.get('path'))))))
                 if parts == ['api', 'stop']:
                     # The launchers stop only an idle interface, and nothing may start after.
                     idle_only = payload.get('idle_only', False)
@@ -372,6 +459,8 @@ def _make_handler(app):
                     if parts[3] == 'cancel':
                         app.jobs.cancel(job)
                         return self._json(dict(ok=True))
+            except NotFound as e:
+                return self._error(404, str(e))
             except (JobError, DevCAError) as e:
                 return self._error(400, str(e))
             return self._error(404, 'Not found.')

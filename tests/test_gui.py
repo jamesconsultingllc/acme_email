@@ -26,7 +26,7 @@ WORKER = [sys.executable, '-c',
           'import sys; sys.path[:0] = [%r, %r]; import cli; assert cli.__file__.startswith(%r); '
           'from certbot_castle.gui import worker; worker.main(cli)' % (FAKE_CLI, ROOT, FAKE_CLI)]
 
-from certbot_castle.gui import certs, folders, instance  # noqa: E402
+from certbot_castle.gui import certs, folders, instance, jobs  # noqa: E402
 from certbot_castle.gui.jobs import JobError, build_job  # noqa: E402
 from certbot_castle.gui.server import COOKIE, App  # noqa: E402
 
@@ -66,19 +66,24 @@ class GuiTest(unittest.TestCase):
                        ca_dir=os.path.join(self.dir, 'devca'))
         self.app.serve_in_thread()
         self.addCleanup(self.app.close)
-        self.cookie = '%s=%s' % (COOKIE, self.app.token)
+        self.cookie = '%s=%s' % (COOKIE, self.app.session)
 
     def call(self, method, path, body=None, headers=None, cookie=True):
         conn = http.client.HTTPConnection('127.0.0.1', self.app.port, timeout=10)
         send = {'X-ACME-Email': '1', 'Content-Type': 'application/json'} if method == 'POST' else {}
         if cookie:
-            send['Cookie'] = self.cookie
+            send.update({'Cookie': self.cookie, instance.KEY_HEADER: self.app.page_key})
         send.update(headers or {})
         conn.request(method, path, json.dumps(body) if body is not None else None, send)
         response = conn.getresponse()
         data = response.read()
         conn.close()
         return response, data
+
+    def download(self, path):
+        """Fetch a file as the page does, through a link that works once."""
+        response, data = self.call('POST', '/api/download', dict(path=path))
+        return self.call('GET', json.loads(data)['url']) if response.status == 200 else (response, data)
 
     def wait(self, job_id, until):
         for _ in range(200):
@@ -92,15 +97,72 @@ class GuiTest(unittest.TestCase):
     def test_access_is_restricted(self):
         self.assertEqual(self.call('GET', '/api/state', cookie=False)[0].status, 403)
         self.assertEqual(self.call('GET', '/signin/wrong', cookie=False)[0].status, 403)
-        response, _ = self.call('GET', '/signin/%s' % self.app.token, cookie=False)
+        link = urllib.parse.urlsplit(self.app.new_link()).path
+        response, _ = self.call('GET', link, cookie=False)
         self.assertEqual(response.status, 303)
-        self.assertIn(self.app.token, response.getheader('Set-Cookie'))
+        self.assertIn(self.app.session, response.getheader('Set-Cookie'))
+        self.assertEqual(response.getheader('Location'), '/#key=' + self.app.page_key)
         self.assertEqual(self.call('GET', '/api/state')[0].status, 200)
         response, _ = self.call('GET', '/static/icon.png')
         self.assertEqual((response.status, response.getheader('Content-Type')), (200, 'image/png'))
         self.assertEqual(self.call('GET', '/api/state', headers={'Host': 'evil.example'})[0].status, 403)
         self.assertEqual(self.call('POST', '/api/jobs', {}, headers={'X-ACME-Email': '0'})[0].status, 403)
         self.assertEqual(self.call('POST', '/api/jobs', {}, headers={'Origin': 'http://evil.example'})[0].status, 403)
+
+    def test_sign_in_link_works_once(self):
+        first, second = (urllib.parse.urlsplit(self.app.new_link()).path for _ in range(2))
+        self.assertEqual(self.call('GET', first, cookie=False)[0].status, 303)
+        response, data = self.call('GET', first, cookie=False)
+        self.assertEqual((response.status, response.getheader('Set-Cookie')), (403, None))
+        self.assertNotIn(self.app.page_key.encode(), data)
+        # Going back to it in the browser that used it leads to the page, with no secrets.
+        response, _ = self.call('GET', first)
+        self.assertEqual((response.status, response.getheader('Location'),
+                          response.getheader('Set-Cookie')), (303, '/', None))
+        self.assertEqual(self.call('GET', second, cookie=False)[0].status, 303)
+        # The launchers' key is not a sign-in link, a cookie or a page key.
+        key = self.app.launcher_key
+        self.assertEqual(self.call('GET', '/signin/' + key, cookie=False)[0].status, 403)
+        self.assertEqual(self.call('GET', '/launcher/' + key, cookie=False)[0].status, 403)
+        launcher = {instance.LAUNCHER_HEADER: key}
+        self.assertEqual(self.call('GET', '/api/state', cookie=False, headers=launcher)[0].status, 403)
+        self.assertEqual(self.call('POST', '/api/jobs', {}, cookie=False, headers=launcher)[0].status, 403)
+        self.assertEqual(self.call('POST', '/api/link', {}, cookie=False)[0].status, 403)
+
+    def test_cookie_alone_is_not_enough(self):
+        # Browsers send the cookie to every port of 127.0.0.1, so another server may have it.
+        make_lineage(self.dir, 'me_example.com', 'me@example.com')
+        stolen = {'Cookie': self.cookie}
+        for path in ('/api/state', '/api/certificates', '/api/certificates/me_example.com/pfx'):
+            self.assertEqual(self.call('GET', path, cookie=False, headers=stolen)[0].status, 403)
+        for path in ('/api/jobs', '/api/download', '/api/stop', '/api/link'):
+            self.assertEqual(self.call('POST', path, {}, cookie=False, headers=stolen)[0].status, 403)
+        response, data = self.call('GET', '/', cookie=False, headers=stolen)
+        self.assertEqual(response.status, 200)
+        self.assertNotIn(self.app.page_key.encode(), data)
+        key_only = {instance.KEY_HEADER: self.app.page_key}
+        self.assertEqual(self.call('GET', '/api/state', cookie=False, headers=key_only)[0].status, 403)
+
+    def test_download_link_works_once(self):
+        make_lineage(self.dir, 'me_example.com', 'me@example.com')
+        stolen = {'Cookie': self.cookie}
+
+        def offer(path):
+            response, data = self.call('POST', '/api/download', dict(path=path))
+            return response.status, json.loads(data)
+        status, data = offer('/api/certificates/me_example.com/pfx')
+        self.assertEqual(status, 200)
+        self.assertEqual(self.call('GET', data['url'], cookie=False)[0].status, 403)
+        # The browser cannot add the key to a download.
+        response, body = self.call('GET', data['url'], cookie=False, headers=stolen)
+        self.assertEqual((response.status, body), (200, b'pfx-bytes'))
+        self.assertIn('me_example.com.pfx', response.getheader('Content-Disposition'))
+        self.assertEqual(self.call('GET', data['url'], cookie=False, headers=stolen)[0].status, 404)
+        for path in ('/api/certificates/nobody/pfx', '/api/dev/root', '/api/state', '/etc/passwd', None):
+            self.assertEqual(offer(path)[0], 404, path)
+        with mock.patch('certbot_castle.gui.server.DOWNLOAD_SECONDS', -1):
+            _, data = offer('/api/certificates/me_example.com/cer')
+        self.assertEqual(self.call('GET', data['url'])[0].status, 404)
 
     def test_lists_certificates_and_serves_pfx(self):
         make_lineage(self.dir, 'me_example.com', 'me@example.com')
@@ -112,16 +174,16 @@ class GuiTest(unittest.TestCase):
         self.assertEqual(listed[1]['emails'], ['me@example.com'])
         self.assertTrue(listed[0]['staging'])
         self.assertEqual(listed[1]['renews_with'], 'IMAP mailbox')
-        response, data = self.call('GET', '/api/certificates/me_example.com/pfx')
+        response, data = self.download('/api/certificates/me_example.com/pfx')
         self.assertEqual((response.status, data), (200, b'pfx-bytes'))
-        self.assertEqual(self.call('GET', '/api/certificates/..%2F..%2Fetc/pfx')[0].status, 404)
-        response, data = self.call('GET', '/api/certificates/me_example.com/cer')
+        self.assertEqual(self.download('/api/certificates/..%2F..%2Fetc/pfx')[0].status, 404)
+        response, data = self.download('/api/certificates/me_example.com/cer')
         self.assertEqual(response.status, 200)
         self.assertEqual(response.getheader('Content-Type'), 'application/pkix-cert')
         self.assertEqual(x509.load_der_x509_certificate(data).subject.rfc4514_string(),
                          'CN=me@example.com')
         self.assertNotIn(b'PRIVATE KEY', data)
-        self.assertEqual(self.call('GET', '/api/certificates/nobody/cer')[0].status, 404)
+        self.assertEqual(self.download('/api/certificates/nobody/cer')[0].status, 404)
 
     def test_gui_writes_sign_in_link_for_launchers(self):
         url_file = os.path.join(self.dir, 'url.txt')
@@ -138,7 +200,7 @@ class GuiTest(unittest.TestCase):
             time.sleep(0.05)
         with open(url_file, encoding='utf-8') as f:
             url = f.read()
-        self.assertRegex(url, r'^http://127\.0\.0\.1:\d+/signin/[A-Za-z0-9_-]+$')
+        self.assertRegex(url, r'^http://127\.0\.0\.1:\d+/launcher/[A-Za-z0-9_-]+$')
         parts = urllib.parse.urlsplit(url)
         token = parts.path.rsplit('/', 1)[1]
         with open(log_file, encoding='utf-8') as f:
@@ -161,8 +223,17 @@ class GuiTest(unittest.TestCase):
             conn.close()
             return response
 
-        signin = call('GET', parts.path)
-        self.assertEqual(signin.status, 303)
+        # What the launchers open: a new link each time, never the key from the file.
+        self.assertEqual(call('GET', parts.path).status, 403)
+        links = [subprocess.run(
+            [sys.executable, '-m', 'certbot_castle.gui.instance', 'check', url_file],
+            cwd=ROOT, capture_output=True, text=True, timeout=60, check=True).stdout.strip()
+                 for _ in range(2)]
+        self.assertNotEqual(links[0], links[1])
+        for link in links:
+            self.assertRegex(link, r'^http://127\.0\.0\.1:%d/signin/[A-Za-z0-9_-]+$' % parts.port)
+            self.assertNotIn(token, link)
+            self.assertEqual(call('GET', urllib.parse.urlsplit(link).path).status, 303)
         self.assertEqual(call('POST', '/api/stop', {'X-ACME-Email': '1'}).status, 403)
         launcher_stop = subprocess.run(
             [sys.executable, '-m', 'certbot_castle.gui.instance', 'stop', url_file],
@@ -176,19 +247,20 @@ class GuiTest(unittest.TestCase):
         nonce = '0123456789abcdef0123456789abcdef'
         response, data = self.call('GET', '/api/hello/' + nonce, cookie=False)
         self.assertEqual(response.status, 200)
-        self.assertEqual(json.loads(data)['proof'], instance.proof(self.app.token, nonce))
-        self.assertNotIn(self.app.token.encode(), data)
+        self.assertEqual(json.loads(data)['proof'], instance.proof(self.app.launcher_key, nonce))
+        self.assertNotIn(self.app.launcher_key.encode(), data)
         self.assertEqual(self.call('GET', '/api/hello/../state', cookie=False)[0].status, 400)
         self.assertEqual(self.call('GET', '/api/hello/' + nonce, cookie=False,
                                    headers={'Host': 'evil.example'})[0].status, 403)
         url_file = os.path.join(self.dir, 'url.txt')
         with open(url_file, 'w', encoding='utf-8') as f:
-            f.write(self.app.entry_url)
-        self.assertEqual(instance.read_running(url_file), self.app.entry_url)
+            f.write(self.app.launcher_url)
+        self.assertEqual(instance.read_running(url_file), self.app.launcher_url)
         # Any other server on that port, here one that does not know the secret, is ignored.
         with open(url_file, 'w', encoding='utf-8') as f:
-            f.write('%ssignin/%s' % (self.app.url, 'x' * 43))
+            f.write('%slauncher/%s' % (self.app.url, 'x' * 43))
         self.assertIsNone(instance.read_running(url_file))
+        self.assertIsNone(instance.sign_in_link(url_file))
         self.assertEqual(instance.stop(url_file), instance.STOPPED)
         self.assertFalse(self.app.stopping.is_set())
         # Something that holds the lock but cannot be verified is never reported as stopped.
@@ -256,7 +328,7 @@ class GuiTest(unittest.TestCase):
         self.assertEqual(self.app.jobs.dirs['work_dir'], os.path.join(new, 'work'))
         listed = json.loads(self.call('GET', '/api/certificates')[1])['certificates']
         self.assertEqual(listed[0]['emails'], ['me@example.com'])
-        self.assertEqual(self.call('GET', '/api/certificates/me_example.com/pfx')[1], b'pfx-bytes')
+        self.assertEqual(self.download('/api/certificates/me_example.com/pfx')[1], b'pfx-bytes')
         with open(os.path.join(new, 'renewal', 'me_example.com.conf'), encoding='utf-8') as f:
             rewritten = f.read()
         self.assertNotIn(self.dir, rewritten)
@@ -394,6 +466,12 @@ class GuiTest(unittest.TestCase):
                                        port='993'), self.dir)
         self.assertTrue(args['imap'] and args['no_passphrase'])
         self.assertEqual((args['password'], args['port']), (' p ', '993'))
+        # The password is sent unencrypted only when that was chosen.
+        self.assertEqual(args['smtp_method'], 'STARTTLS')
+        imap = dict(ok, method='imap', login='u', password='p', host='h', smtp_host='s')
+        self.assertEqual(build_job(dict(imap, smtp_method='plain'), self.dir)[1]['smtp_method'], 'plain')
+        with self.assertRaises(JobError):
+            build_job(dict(imap, smtp_method='none'), self.dir)
         response, data = self.call('POST', '/api/jobs', dict(command='cert', emails=['bad']))
         self.assertEqual(response.status, 400)
         self.assertIn('not a valid email', json.loads(data)['error'])
@@ -423,19 +501,36 @@ class GuiTest(unittest.TestCase):
                          ['Challenge sent to me@example.com'])
         self.assertFalse(any('"x"' in json.dumps(e) for e in snap['events']))
 
+    def test_long_jobs_keep_their_questions(self):
+        job = jobs.Job('cert', 'x')
+        with mock.patch.object(jobs, 'MAX_EVENTS', 100):
+            job.add(dict(type='prompt', id=1))
+            for number in range(250):
+                job.add(dict(type='log', text=str(number)))
+            seen = job.snapshot()
+            job.add(dict(type='prompt', id=2))
+            job.add(dict(type='output', text='last'))
+        self.assertLessEqual(len(seen['events']), 100)
+        self.assertEqual(seen['events'][0], dict(type='prompt', id=1))
+        self.assertEqual(seen['events'][-1]['text'], '249')
+        self.assertEqual(seen['next'], 251)
+        later = job.snapshot(seen['next'])
+        self.assertEqual(later['events'], [dict(type='prompt', id=2), dict(type='output', text='last')])
+        self.assertEqual(job.snapshot(later['next'])['events'], [])
+
     def test_development_certificates(self):
         self.assertFalse(json.loads(self.call('GET', '/api/dev')[1])['ca']['exists'])
-        self.assertEqual(self.call('GET', '/api/dev/root')[0].status, 404)
+        self.assertEqual(self.download('/api/dev/root')[0].status, 404)
         response, data = self.call('POST', '/api/dev/create', dict(names=['localhost', '127.0.0.1']))
         self.assertEqual(response.status, 201)
         cert_id = json.loads(data)['id']
         state = json.loads(self.call('GET', '/api/dev')[1])
         self.assertEqual(state['certificates'][0]['names'], ['localhost', '127.0.0.1'])
-        self.assertEqual(self.call('GET', '/api/dev/%s/pfx' % cert_id)[0].status, 200)
-        root = self.call('GET', '/api/dev/root')[1]
+        self.assertEqual(self.download('/api/dev/%s/pfx' % cert_id)[0].status, 200)
+        root = self.download('/api/dev/root')[1]
         self.assertIn(b'BEGIN CERTIFICATE', root)
         self.assertNotIn(b'PRIVATE KEY', root)
-        self.assertEqual(self.call('GET', '/api/dev/..%2F..%2Fx/pfx')[0].status, 404)
+        self.assertEqual(self.download('/api/dev/..%2F..%2Fx/pfx')[0].status, 404)
         self.assertEqual(self.call('POST', '/api/dev/delete', dict(id='../..'))[0].status, 400)
         self.assertEqual(self.call('POST', '/api/dev/create', dict(names=['https://x']))[0].status, 400)
         self.assertEqual(self.call('POST', '/api/dev/create', dict(names=['x.test']), cookie=False)[0].status, 403)
@@ -466,6 +561,9 @@ class GuiTest(unittest.TestCase):
                             for e in snap['events'] if e['type'] == 'notify'))
         self.assertEqual(certs.list_certificates(self.dir)[0]['status'], 'revoked')
         self.assertEqual(self.call('POST', '/api/jobs', dict(command='revoke', cert_name='nope'))[0].status, 400)
+        response, data = self.call('POST', '/api/jobs', dict(command='renew', cert_name='me_example.com', force=True))
+        self.assertEqual(response.status, 400)
+        self.assertIn('revoked', json.loads(data)['error'])
 
 
 if __name__ == '__main__':

@@ -84,7 +84,7 @@
             <label>SMTP server<input name="smtp_host" autocomplete="off" placeholder="smtp.example.com"></label>
             <label>SMTP port<input name="smtp_port" inputmode="numeric" placeholder="Detect automatically"></label>
             <label>SMTP security<select name="smtp_method">
-              <option value="">Default</option><option>STARTTLS</option><option>SSL</option><option>plain</option></select></label>
+              <option value="STARTTLS" selected>STARTTLS (recommended)</option><option value="SSL">SSL/TLS</option><option value="plain">None (password sent unencrypted)</option></select></label>
             <span></span>
             <label>SMTP login<input name="smtp_login" autocomplete="off" placeholder="Same as IMAP"></label>
             <label>SMTP password<input name="smtp_password" type="password" autocomplete="off" placeholder="Same as IMAP"></label>

@@ -2,16 +2,21 @@ import os
 import shutil
 import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 from unittest import mock
 
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.serialization import pkcs12
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
 
+from certbot_castle import devca  # noqa: E402
 from certbot_castle.devca import DevCA, DevCAError, parse_names  # noqa: E402
 
 
@@ -77,10 +82,13 @@ class DevCATest(unittest.TestCase):
         self.assertTrue(renewed['pfx_passphrase'])
         with open(renewed['pfx_path'], 'rb') as f:
             pkcs12.load_key_and_certificates(f.read(), b'pw')
+        self.assertEqual(self.ca.issue(['b.test', 'a.test'])['id'], first['id'])  # any order
         self.assertEqual(self.ca.issue(['a.test'])['id'], 'a.test-2')
         self.ca.issue(['::1'])
         self.assertEqual(len(self.ca.list()), 3)
         self.ca.delete('a.test')
+        self.assertEqual(len(self.ca.list()), 2)
+        self.assertEqual(self.ca.issue(['a.test'])['id'], 'a.test-2')  # though a.test is free
         self.assertEqual(len(self.ca.list()), 2)
         for bad in ('..', '../ca', '', 'nope'):
             with self.assertRaises(DevCAError):
@@ -96,6 +104,54 @@ class DevCATest(unittest.TestCase):
         with self.assertRaises(DevCAError):
             self.ca.issue(['localhost'])
         self.assertEqual(self.ca.root(), root)
+
+    def test_processes_share_one_root(self):
+        code = ('import sys; sys.path.insert(0, %r); from certbot_castle.devca import DevCA; '
+                'print(DevCA(sys.argv[1]).issue([sys.argv[2]])["id"])' % ROOT)
+        procs = [subprocess.Popen([sys.executable, '-c', code, self.ca.dir, 'n%d.test' % n],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) for n in range(6)]
+        for proc in procs:
+            _, error = proc.communicate(timeout=60)
+            self.assertEqual(proc.returncode, 0, error)
+        root = self.ca.root()
+        with open(self.ca.root_key_path, 'rb') as f:
+            key = serialization.load_pem_private_key(f.read(), None)
+        self.assertEqual(key.public_key(), root.public_key())
+        certificates = self.ca.list()
+        self.assertEqual(len(certificates), 6)
+        for cert in certificates:
+            with open(cert['cert_path'], 'rb') as f:
+                x509.load_pem_x509_certificate(f.read()).verify_directly_issued_by(root)
+
+    def test_waits_for_another_process(self):
+        with self.ca._exclusive(), mock.patch.object(devca, 'LOCK_TIMEOUT', 0.1):
+            with self.assertRaisesRegex(DevCAError, 'Another program'):
+                DevCA(self.ca.dir).issue(['localhost'])
+        self.ca.issue(['localhost'])
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and shutil.which('certutil'), 'needs NSS certutil')
+    def test_browser_databases(self):
+        good, bad = (os.path.join(self.dir, name) for name in ('good', 'bad'))
+        for path in (good, bad):
+            os.mkdir(path)
+        subprocess.run(['certutil', '-N', '-d', 'sql:' + good, '--empty-password'], check=True)
+        with open(os.path.join(bad, 'cert9.db'), 'wb') as f:
+            f.write(b'not a database' * 100)
+        self.ca.ensure_root()
+        name = self.ca._anchor_name(self.ca.root())
+        with mock.patch.object(devca, 'nss_databases', return_value=[good]):
+            self.assertEqual(self.ca._set_nss_trust(False), [])  # already absent
+            for _ in range(2):
+                self.assertEqual(self.ca._set_nss_trust(True), [])
+                self.assertEqual(devca._nss_state(good, name), (True, True, None))
+            self.assertEqual(self.ca._set_nss_trust(False), [])
+            self.assertEqual(devca._nss_state(good, name), (False, False, None))
+        with mock.patch.object(devca, 'nss_databases', return_value=[bad, good]):
+            for trusted in (True, False):
+                problems = self.ca._set_nss_trust(trusted)
+                self.assertEqual(len(problems), 1)
+                self.assertIn(bad, problems[0])
+                self.assertEqual(devca._nss_state(good, name)[0], trusted)
 
     def test_trust_commands(self):
         self.ca.ensure_root()

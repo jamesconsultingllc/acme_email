@@ -17,6 +17,7 @@ from certbot import interfaces
 from certbot.compat import misc
 
 from certbot_castle import csr as csr_util
+from certbot_castle.gui.certs import revoked_serials
 from certbot_castle.utils import get_root_ca_certs
 
 from cryptography import x509
@@ -290,6 +291,10 @@ def revoke_cert(args, config):
     if (cert_path):
         os.unlink(cert_path)
 
+def _serial(cert_path):
+    with open(cert_path, 'rb') as f:
+        return format(x509.load_pem_x509_certificate(f.read()).serial_number, 'x')
+
 def renew_certs(args, config):
     root_cert_advise()
     cli_args = prepare_cli_args(args)
@@ -300,15 +305,22 @@ def renew_certs(args, config):
     renewed = 0
     failed = []
     parse_failures = 0
+    matched = False
     only_cert_name = getattr(args, 'cert_name', None)
+    revoked = revoked_serials(config.config_dir)
     for renewal_file in storage.renewal_conf_files(config):
         if only_cert_name and storage.lineagename_for_filename(renewal_file) != only_cert_name:
             continue
+        matched = True
         display_util.notification("Processing\n" + renewal_file, pause=False)
         lineage_config = copy.deepcopy(config)
         lineage = renewal.reconstitute(lineage_config, renewal_file)
         if lineage is None:
             parse_failures += 1
+            display_util.notification(f"Failed to read {renewal_file}", pause=False)
+            continue
+        if not only_cert_name and _serial(lineage.cert_path) in revoked:
+            display_util.notification(f"Skipping {lineage.lineagename}: it was revoked.", pause=False)
             continue
         if (not args.force) and (not _should_renew_now(lineage.cert_path)):
             continue
@@ -317,12 +329,15 @@ def renew_certs(args, config):
             installer, auth = plug_sel.choose_configurator_plugins(lineage_config, plugins, "certonly")
         except errors.PluginSelectionError as e:
             logger.info("Could not choose appropriate plugin for %s: %s", renewal_file, e)
+            failed.append((lineage.lineagename, lineage.fullchain_path, str(e)))
             continue
         le_client = certbot_main._init_le_client(lineage_config, auth, installer)
 
         emails = _extract_emails_from_cert(lineage.cert_path)
         if not emails:
             logger.warning("Skipping %s: no e-mail identifiers found in current cert.", lineage.lineagename)
+            failed.append((lineage.lineagename, lineage.fullchain_path,
+                           "no e-mail address in the current certificate"))
             continue
         action = "Simulating renewal of an existing certificate" if lineage_config.dry_run else "Renewing an existing certificate"
         display_util.notification(f"{action} for {', '.join(emails)}", pause=False)
@@ -358,7 +373,9 @@ def renew_certs(args, config):
             if csr and getattr(csr, 'file', None):
                 util.safely_remove(csr.file)
 
-    if config.dry_run:
+    if only_cert_name and not matched:
+        raise errors.Error(f"No certificate named {only_cert_name}.")
+    if config.dry_run and not failed and not parse_failures:
         display_util.notify("The dry run was successful.")
     if failed and renewed == 0:
         display_util.notification(
@@ -372,7 +389,10 @@ def renew_certs(args, config):
     else:
         display_util.notify(f"Renewed {renewed} certificate lineage(s).")
     if failed or parse_failures:
-        display_util.notify(f"{len(failed)} renew failure(s), {parse_failures} parse failure(s)")
+        # Raised, as certbot does, so that callers and exit codes do not report success.
+        reasons = [f"{name}: {reason}" for name, _, reason in failed]
+        raise errors.Error("; ".join(
+            [f"{len(failed)} renew failure(s), {parse_failures} parse failure(s)"] + reasons))
 
 def main(args, displayer=None):
     ## Prepare storage system
