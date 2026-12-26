@@ -117,7 +117,7 @@ python3 devcert.py create localhost 127.0.0.1 ::1 '*.myapp.test'
 python3 devcert.py list
 ```
 
-Each certificate comes as `fullchain.pem` and `key.pem`, and as `cert.pfx`. Running `create` again with the same names, in any order, renews it in place. `untrust` removes the CA from the trust store. The same functions are under *Local development* in the graphical interface.
+Each certificate comes as `fullchain.pem` and `key.pem`, and as `cert.pfx`. Running `create` again with the same names, in any order, renews it in place. `untrust` removes the CA from the trust store. The same functions are under *Local development* in the graphical interface, which also adds `localhost` and `127.0.0.1` unless you untick that; `devcert.py` uses exactly the names you give.
 
 For ASP.NET Core, point Kestrel at the files:
 

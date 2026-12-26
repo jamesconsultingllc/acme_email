@@ -153,7 +153,8 @@
       <form id="dev-form" class="dev-form" novalidate>
         <h2>Create a certificate</h2>
         <label for="dev-names" class="hint">Host names, wildcards or IP addresses, one per line. All of them go into one certificate.</label>
-        <textarea id="dev-names" name="names" rows="3" spellcheck="false" autocomplete="off" placeholder="localhost&#10;127.0.0.1&#10;*.myapp.test"></textarea>
+        <textarea id="dev-names" name="names" rows="3" spellcheck="false" autocomplete="off" placeholder="myapp.test&#10;*.myapp.test"></textarea>
+        <label class="check"><input type="checkbox" name="local" checked> Also add <code>localhost</code> and <code>127.0.0.1</code></label>
         <label class="dev-pass">Passphrase for the .pfx<input name="passphrase" type="password" autocomplete="new-password" placeholder="Optional"></label>
         <div id="dev-hosts" hidden>
           <label class="check"><input type="checkbox" name="hosts"> Point these names to this computer</label>

@@ -269,6 +269,7 @@
 
   // ---- Local development -------------------------------------------------
   var devForm = $('dev-form');
+  var LOCAL_NAMES = ['localhost', '127.0.0.1'];
 
   function devAction(action, payload, errorEl) {
     showError(errorEl, '');
@@ -332,6 +333,8 @@
         if (!cert.pfx_passphrase) return devAction('create', { names: cert.names }, $('dev-page-error'));
         // The passphrase is not stored, so it has to be entered again.
         devForm.elements.names.value = cert.names.join('\n');
+        // Other names would make another certificate instead of renewing this one.
+        devForm.elements.local.checked = LOCAL_NAMES.every(function (name) { return cert.names.indexOf(name) >= 0; });
         showError($('dev-error'), 'Enter the passphrase for the new .pfx, then create the certificate again.');
         devForm.elements.passphrase.focus();
       } }));
@@ -372,8 +375,11 @@
 
   devForm.addEventListener('submit', function (event) {
     event.preventDefault();
+    var names = devForm.elements.names.value.split(/[\s,;]+/).filter(Boolean);
+    // After the names that were typed: the first one names the certificate and its folder.
+    if (names.length && devForm.elements.local.checked) names = names.concat(LOCAL_NAMES);
     devAction('create', {
-      names: devForm.elements.names.value.split(/[\s,;]+/).filter(Boolean),
+      names: names,
       passphrase: devForm.elements.passphrase.value,
       hosts: !$('dev-hosts').hidden && devForm.elements.hosts.checked
     }, $('dev-error')).then(function (cert) { if (cert) devForm.reset(); });
