@@ -269,11 +269,15 @@
 
   // ---- Local development -------------------------------------------------
   var devForm = $('dev-form');
+  var LOCAL_NAMES = ['localhost', '127.0.0.1'];
 
   function devAction(action, payload, errorEl) {
     showError(errorEl, '');
     return request('POST', '/api/dev/' + action, payload).then(function (data) {
-      return loadDevelopment().then(function () { return data; });
+      return loadDevelopment().then(function () {
+        if (data.problems && data.problems.length) showError($('dev-page-error'), data.problems.join('\n'));
+        return data;
+      });
     }).catch(function (e) { showError(errorEl, e.message); return null; });
   }
 
@@ -281,7 +285,6 @@
     button.disabled = true;
     devAction(action, {}, $('dev-page-error')).then(function (data) {
       button.disabled = false;
-      if (data && data.problems.length) showError($('dev-page-error'), data.problems.join('\n'));
       if (!data || !data.commands.length) return;
       var panel = $('dev-ca');
       panel.appendChild(h('p', { text: 'This needs administrator rights. Run these commands in a terminal, then check again:' }));
@@ -317,7 +320,7 @@
     }
   }
 
-  function devCard(cert) {
+  function devCard(cert, hosts) {
     var card = h('article', { class: 'cert ' + cert.status },
       h('div', { class: 'cert-top' }, h('h2', { class: 'cert-emails', text: cert.names.join(', ') }),
         h('span', { class: 'cert-state', text: stateText(cert) })));
@@ -330,9 +333,19 @@
         if (!cert.pfx_passphrase) return devAction('create', { names: cert.names }, $('dev-page-error'));
         // The passphrase is not stored, so it has to be entered again.
         devForm.elements.names.value = cert.names.join('\n');
+        // Other names would make another certificate instead of renewing this one.
+        devForm.elements.local.checked = LOCAL_NAMES.every(function (name) { return cert.names.indexOf(name) >= 0; });
         showError($('dev-error'), 'Enter the passphrase for the new .pfx, then create the certificate again.');
         devForm.elements.passphrase.focus();
       } }));
+      // Both when only some of the names are there.
+      var hostsButton = function (text, add) {
+        actions.appendChild(h('button', { type: 'button', class: 'btn', text: text, onclick: function () {
+          devAction('hosts', { id: cert.id, add: add }, $('dev-page-error'));
+        } }));
+      };
+      if (hosts.writable && cert.hosts === false) hostsButton('Point to this computer', true);
+      if (hosts.writable && cert.hosts_managed) hostsButton('Remove from hosts file', false);
     }
     actions.appendChild(h('button', { type: 'button', class: 'btn danger', text: 'Delete', onclick: function () {
       if (window.confirm('Delete the certificate and private key for ' + cert.names.join(', ') + '?')) {
@@ -345,6 +358,8 @@
     fact(facts, 'Private key', cert.key_path, true);
     fact(facts, 'PFX', cert.pfx_path, true);
     fact(facts, 'SHA-256 fingerprint', cert.fingerprint, true);
+    if (cert.hosts) card.appendChild(h('p', { class: 'hint', text: 'These names point to this computer in your hosts file.' +
+        (cert.hosts_managed ? '' : ' ACME Email did not add those lines, so only you can remove them, by editing the file.') }));
     card.appendChild(h('details', {}, h('summary', { text: 'File locations' }), facts));
     return card;
   }
@@ -354,15 +369,22 @@
       renderCA(data.ca);
       var list = $('dev-list');
       list.textContent = '';
-      data.certificates.forEach(function (cert) { list.appendChild(devCard(cert)); });
+      data.certificates.forEach(function (cert) { list.appendChild(devCard(cert, data.hosts)); });
+      $('dev-hosts').hidden = !data.hosts.writable;
+      $('dev-hosts-help').hidden = data.hosts.writable;
+      if (data.hosts.error) showError($('dev-page-error'), data.hosts.error);
     }).catch(function (e) { showError($('dev-page-error'), e.message); });
   }
 
   devForm.addEventListener('submit', function (event) {
     event.preventDefault();
+    var names = devForm.elements.names.value.split(/[\s,;]+/).filter(Boolean);
+    // After the names that were typed: the first one names the certificate and its folder.
+    if (names.length && devForm.elements.local.checked) names = names.concat(LOCAL_NAMES);
     devAction('create', {
-      names: devForm.elements.names.value.split(/[\s,;]+/).filter(Boolean),
-      passphrase: devForm.elements.passphrase.value
+      names: names,
+      passphrase: devForm.elements.passphrase.value,
+      hosts: !$('dev-hosts').hidden && devForm.elements.hosts.checked
     }, $('dev-error')).then(function (cert) { if (cert) devForm.reset(); });
   });
 

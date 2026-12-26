@@ -124,7 +124,7 @@ class DevCATest(unittest.TestCase):
                 x509.load_pem_x509_certificate(f.read()).verify_directly_issued_by(root)
 
     def test_waits_for_another_process(self):
-        with self.ca._exclusive(), mock.patch.object(devca, 'LOCK_TIMEOUT', 0.1):
+        with self.ca.exclusive(), mock.patch.object(devca, 'LOCK_TIMEOUT', 0.1):
             with self.assertRaisesRegex(DevCAError, 'Another program'):
                 DevCA(self.ca.dir).issue(['localhost'])
         self.ca.issue(['localhost'])

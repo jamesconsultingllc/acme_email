@@ -90,7 +90,7 @@ def _write(path, data, mode=0o600):
         raise
 
 
-def _try_lock(f):
+def try_lock(f):
     """Lock an open file without waiting. The system releases it if the process dies."""
     try:
         if os.name == 'nt':
@@ -181,21 +181,32 @@ class DevCA:
         self.root_key_path = os.path.join(self.dir, 'rootCA-key.pem')
         self.certs_dir = os.path.join(self.dir, 'certs')
         self.lock_path = os.path.join(self.dir, '.lock')
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._held = False
 
     @contextlib.contextmanager
-    def _exclusive(self):
-        """Keep other threads, and other processes such as devcert.py, from changing the CA."""
+    def exclusive(self):
+        """Keep other threads, and other processes such as devcert.py, from changing the CA.
+
+        May be held around several calls that also take it.
+        """
         with self._lock:
+            if self._held:
+                yield
+                return
             os.makedirs(self.dir, mode=0o700, exist_ok=True)
             with open(self.lock_path, 'a+b') as f:
                 deadline = time.monotonic() + LOCK_TIMEOUT
-                while not _try_lock(f):
+                while not try_lock(f):
                     if time.monotonic() >= deadline:
                         raise DevCAError('Another program is using the development CA in %s. '
                                          'Try again when it has finished.' % self.dir)
                     time.sleep(0.05)
-                yield  # closing the file releases the lock
+                self._held = True
+                try:
+                    yield  # closing the file releases the lock
+                finally:
+                    self._held = False
 
     # -- root ----------------------------------------------------------
     def exists(self):
@@ -208,11 +219,11 @@ class DevCA:
         return x509.load_pem_x509_certificate(_read(self.root_path))
 
     def ensure_root(self):
-        with self._exclusive():
+        with self.exclusive():
             return self._ensure_root()
 
     def _ensure_root(self):
-        """Call inside _exclusive()."""
+        """Call inside exclusive()."""
         has_cert, has_key = self.exists(), os.path.isfile(self.root_key_path)
         if has_cert != has_key:
             # Silently replacing half a CA would orphan the trusted root.
@@ -286,7 +297,7 @@ class DevCA:
         names = parse_names(names)
         if not 1 <= days <= MAX_DAYS:
             raise DevCAError('The lifetime must be between 1 and %d days.' % MAX_DAYS)
-        with self._exclusive():
+        with self.exclusive():
             root = self._ensure_root()
             root_key = serialization.load_pem_private_key(_read(self.root_key_path), password=None)
             now = _now()
@@ -328,7 +339,7 @@ class DevCA:
             _write(self._path(cert_id, 'fullchain.pem'), _cert_pem(cert) + _cert_pem(root), 0o644)
             _write(self._path(cert_id, 'cert.pfx'), pfx)
             _write(self._path(cert_id, 'info.json'), json.dumps(
-                dict(pfx_passphrase=bool(passphrase))).encode('utf-8'), 0o644)
+                dict(pfx_passphrase=bool(passphrase), names=names)).encode('utf-8'), 0o644)
             _write(self._path(cert_id, 'cert.pem'), _cert_pem(cert), 0o644)
         return self.get(cert_id)
 
@@ -342,12 +353,9 @@ class DevCA:
             entry[key] = os.path.join(path, name)
         cert = self._load(cert_id)
         if cert is None:
-            entry.update(status='unreadable', names=[cert_id])
+            entry.update(status='unreadable', names=self._saved_names(cert_id) or [cert_id])
             return entry
-        try:
-            info = json.loads(_read(os.path.join(path, 'info.json')).decode('utf-8'))
-        except (OSError, ValueError):
-            info = {}
+        info = self._info(cert_id)
         now, end = _now(), _utc(cert, 'not_valid_after')
         status = 'valid'
         if end <= now:
@@ -363,6 +371,33 @@ class DevCA:
             fingerprint=cert.fingerprint(hashes.SHA256()).hex())
         return entry
 
+    def _info(self, cert_id):
+        try:
+            info = json.loads(_read(self._path(cert_id, 'info.json')).decode('utf-8'))
+        except (OSError, ValueError):
+            return {}
+        return info if isinstance(info, dict) else {}
+
+    def _saved_names(self, cert_id):
+        names = self._info(cert_id).get('names')
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            return None
+        try:
+            return parse_names(names)
+        except DevCAError:
+            return None
+
+    def save_names(self, cert_id):
+        """Keep the names apart from the certificate, in case it cannot be read later.
+
+        issue() does this too; certificates from earlier versions lack it.
+        """
+        with self.exclusive():
+            entry = self.get(cert_id)
+            if entry['status'] != 'unreadable' and self._saved_names(cert_id) != entry['names']:
+                _write(self._path(cert_id, 'info.json'), json.dumps(
+                    dict(self._info(cert_id), names=entry['names'])).encode('utf-8'), 0o644)
+
     def list(self):
         entries = [self.get(cert_id) for cert_id in self._ids()]
         return sorted(entries, key=lambda e: e.get('not_after') or '')
@@ -371,7 +406,7 @@ class DevCA:
         path = self._path(cert_id)
         if not os.path.isdir(path):
             raise DevCAError('No such certificate.')
-        with self._exclusive():
+        with self.exclusive():
             if not os.path.isdir(path):  # deleted while waiting
                 raise DevCAError('No such certificate.')
             shutil.rmtree(path)
@@ -433,11 +468,11 @@ class DevCA:
         ask on, and a message for each browser database that was not changed.
         """
         # One change at a time, or the system and the browsers could end up different.
-        with self._exclusive():
+        with self.exclusive():
             return self._set_trust(trusted, interactive)
 
     def _set_trust(self, trusted, interactive):
-        """Call inside _exclusive()."""
+        """Call inside exclusive()."""
         if trusted:
             self._ensure_root()
         commands = self.trust_commands(remove=not trusted)
