@@ -47,6 +47,7 @@ classifiers = [
 
 [project.optional-dependencies]
 desktop = ["pywebview"]
+tray = ["pystray", "Pillow"]
 
 [project.entry-points."certbot.plugins"]
 castle-interactive = "certbot_castle.plugins.interactive:Authenticator"

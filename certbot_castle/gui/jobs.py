@@ -12,7 +12,7 @@ import uuid
 from certbot_castle.gui import certs
 
 EMAIL_RE = re.compile(r'^[^@\s*]+@[^@\s*]+\.[^@\s*]+$')
-USAGES = ('digitalSignature', 'contentCommitment', 'keyEncipherment', 'keyAgreement')
+USAGES = ('digitalSignature', 'contentCommitment', 'keyEncipherment')
 REASONS = ('unspecified', 'keycompromise', 'affiliationchanged', 'superseded',
            'cessationofoperation')
 SMTP_METHODS = ('STARTTLS', 'SSL', 'plain')
@@ -68,7 +68,9 @@ def build_job(payload, config_dir):
         if contact and not EMAIL_RE.match(contact):
             raise JobError('The contact address is not a valid email address.')
         args['contact'] = contact
-        usage = [u for u in (payload.get('usage') or []) if u in USAGES]
+        usage = list(dict.fromkeys(payload.get('usage') or []))
+        if any(u not in USAGES for u in usage):
+            raise JobError('Unknown certificate usage.')
         args['usage'] = usage or None
         args['key_path'] = _text(payload, 'key_path')
         if args['key_path'] and not os.path.isfile(args['key_path']):
@@ -198,13 +200,20 @@ class JobManager:
         self.worker_cmd = worker_cmd or [sys.executable, '-m', 'certbot_castle.gui.worker']
         self.jobs = {}
         self.current = None
+        self.closed = False  # set once the interface stops; nothing new may start
         self.lock = threading.Lock()
+
+    def _check_idle(self):
+        """Call with self.lock held."""
+        if self.closed:
+            raise JobError('ACME Email is stopping.')
+        if self.current and self.current.status == 'running':
+            raise JobError('"%s" is still running. Wait for it to finish or cancel it.'
+                           % self.current.title)
 
     def start(self, command, args, title, on_success=None):
         with self.lock:
-            if self.current and self.current.status == 'running':
-                raise JobError('"%s" is still running. Wait for it to finish or cancel it.'
-                               % self.current.title)
+            self._check_idle()
             job = Job(command, title)
             args = dict(args, **self.dirs)
             env = dict(os.environ, PYTHONUNBUFFERED='1', PYTHONIOENCODING='utf-8')
@@ -288,6 +297,25 @@ class JobManager:
         job.proc.terminate()
 
     def shutdown(self):
-        job = self.current
+        """Refuse new work and cancel the running job.
+
+        Waits for an action running under while_idle, such as a folder change,
+        so that it is never cut short.
+        """
+        with self.lock:
+            self.closed = True
+            job = self.current
         if job and job.status == 'running':
             self.cancel(job)
+
+    def close_if_idle(self):
+        """Refuse new work from now on, unless a job is running (then JobError)."""
+        with self.lock:
+            self._check_idle()
+            self.closed = True
+
+    def while_idle(self, action):
+        """Run action while no job runs, and keep new jobs from starting meanwhile."""
+        with self.lock:
+            self._check_idle()
+            return action()
