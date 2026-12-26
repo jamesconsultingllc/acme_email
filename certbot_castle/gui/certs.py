@@ -7,7 +7,7 @@ import os
 import re
 
 from cryptography import x509
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.x509.oid import NameOID
 
 REVOKED_FILE = 'gui-revoked.json'
@@ -152,3 +152,16 @@ def find_certificate(config_dir, name):
         if cert['name'] == name:
             return cert
     return None
+
+
+def public_certificate_der(config_dir, name):
+    """DER bytes of a known lineage's certificate (no private key), or None."""
+    cert = find_certificate(config_dir, name)
+    if not cert or cert.get('status') == 'unreadable':
+        return None
+    try:
+        with open(cert['cert_path'], 'rb') as f:
+            parsed = x509.load_pem_x509_certificate(f.read())
+    except (OSError, ValueError):
+        return None
+    return parsed.public_bytes(serialization.Encoding.DER)

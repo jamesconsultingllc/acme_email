@@ -31,7 +31,9 @@
         return data;
       });
     }, function () {
-      throw new Error('The interface server is not running any more. Start gui.py again.');
+      var error = new Error('The interface has stopped. Start it again from the ACME Email shortcut or launcher.');
+      error.offline = true;
+      throw error;
     });
   }
 
@@ -41,9 +43,11 @@
   }
 
   // ---- Views -------------------------------------------------------------
-  var views = ['certificates', 'request', 'development', 'activity'];
+  var views = ['certificates', 'request', 'development', 'activity', 'folder'];
+  var stopped = false;
 
   function route() {
+    if (stopped) return;
     var view = location.hash.replace('#', '');
     if (views.indexOf(view) < 0) view = 'certificates';
     views.forEach(function (name) { $('view-' + name).hidden = name !== view; });
@@ -112,6 +116,8 @@
       actions.appendChild(h('a', { class: 'btn', text: 'Download .pfx',
         href: '/api/certificates/' + encodeURIComponent(cert.name) + '/pfx', download: cert.name + '.pfx' }));
     }
+    actions.appendChild(h('a', { class: 'btn', text: 'Download public certificate (.cer)',
+      href: '/api/certificates/' + encodeURIComponent(cert.name) + '/cer', download: cert.name + '.cer' }));
     if (cert.status !== 'revoked') {
       actions.appendChild(h('button', { type: 'button', class: 'btn', text: 'Renew now',
         onclick: function () { startJob({ command: 'renew', cert_name: cert.name, force: true }); } }));
@@ -516,11 +522,108 @@
     if (job) request('POST', '/api/jobs/' + job.id + '/cancel').catch(function () {});
   });
 
+  // ---- Stop --------------------------------------------------------------
+  function showStopped() {
+    stopped = true;
+    clearTimeout(timer);
+    views.forEach(function (name) { $('view-' + name).hidden = true; });
+    document.querySelector('.rail').hidden = true;
+    document.querySelector('.shell').classList.add('stopped');
+    $('view-stopped').hidden = false;
+    $('view-stopped').focus();
+  }
+
+  $('stop-app').addEventListener('click', function () {
+    if (job && job.status === 'running' &&
+        !window.confirm('"' + $('job-title').textContent + '" is still running. Stopping cancels it. Stop anyway?')) {
+      return;
+    }
+    showError($('stop-error'), '');
+    request('POST', '/api/stop').then(showStopped, function (error) {
+      showError($('stop-error'), error.offline
+        ? 'ACME Email did not answer, so it may already have stopped. If its icon is still in the notification area, use Stop there.'
+        : 'ACME Email did not stop: ' + error.message);
+    });
+  });
+
+  // ---- Certificate folder ------------------------------------------------
+  var folderForm = $('folder-form');
+  var folderBrowse = $('folder-browse');
+  var folderStatus = $('folder-done');
+  var browsePrompt = 'Choose a folder in the new window.';
+  var folderBusy = false;
+
+  function setFolder(dir) {
+    $('config-dir').textContent = dir;
+    $('folder-current').textContent = dir;
+  }
+
+  function setFolderBusy(busy) {
+    folderBusy = busy;
+    folderForm.elements.path.readOnly = busy;
+    folderForm.elements.copy.disabled = busy;
+    // Keep keyboard focus on the button while the native picker is open.
+    folderForm.querySelectorAll('button').forEach(function (button) {
+      button.setAttribute('aria-disabled', String(busy));
+    });
+  }
+
+  function folderRequest(path, body, progress, done) {
+    if (folderBusy) return;
+    setFolderBusy(true);
+    showError($('folder-error'), '');
+    folderStatus.classList.remove('success');
+    folderStatus.textContent = progress;
+    request('POST', path, body).finally(function () {
+      setFolderBusy(false);
+    }).then(done, function (error) {
+      showError($('folder-error'), error.message);
+      folderStatus.textContent = 'The path in New folder is unchanged.';
+    });
+  }
+
+  folderForm.addEventListener('submit', function (e) {
+    e.preventDefault();
+    if (folderBusy) return;
+    var path = folderForm.elements.path.value.trim();
+    if (!path) {
+      folderStatus.textContent = '';
+      showError($('folder-error'), 'Enter the full path of the new folder' +
+        (folderBrowse.hidden ? '.' : ', or choose Browse.'));
+      folderForm.elements.path.focus();
+      return;
+    }
+    var body = { path: path, copy: folderForm.elements.copy.checked };
+    folderRequest('/api/folder', body, 'Switching certificate folders…', function (data) {
+      setFolder(data.config_dir);
+      folderForm.elements.path.value = '';
+      folderStatus.classList.add('success');
+      folderStatus.textContent = (data.copied ? 'Your certificates were copied. ' : '') +
+        'ACME Email now uses ' + data.config_dir + '.';
+    });
+  });
+
+  folderBrowse.addEventListener('click', function () {
+    folderRequest('/api/folder/browse', {}, browsePrompt, function (data) {
+      if (!data.path) {
+        folderStatus.textContent = 'No folder selected. The path is unchanged.';
+        return;
+      }
+      folderForm.elements.path.value = data.path;
+      folderStatus.textContent = 'Folder selected. Choose "Use this folder" to switch.';
+      if (document.activeElement === folderBrowse) folderForm.elements.path.focus();
+    });
+  });
+
   // ---- Start -------------------------------------------------------------
   request('GET', '/api/state').then(function (state) {
-    $('config-dir').textContent = state.config_dir;
+    setFolder(state.config_dir);
+    folderBrowse.hidden = !state.can_browse;
+    $('folder-temporary').hidden = state.remembers_folder;
     $('version').textContent = 'Version ' + state.version;
-    if (!state.windows) {
+    if (state.windows) {
+      browsePrompt += ' If needed, press Alt+Tab to switch to the folder picker.';
+    } else {
       var outlook = $('choice-outlook');
       outlook.classList.add('unavailable');
       outlook.querySelector('input').disabled = true;
