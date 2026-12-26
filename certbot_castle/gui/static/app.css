@@ -144,6 +144,21 @@ main { padding: 2.25rem clamp(1.25rem, 4vw, 3.5rem) 4rem; max-width: 62rem; outl
 .empty { background: var(--paper); border: 1px dashed var(--line); border-radius: 6px; padding: 2rem 1.5rem; color: var(--ink-soft); max-width: 40rem; }
 .empty strong { display: block; font-family: var(--serif); font-size: 1.2rem; color: var(--ink); margin-bottom: 0.3rem; }
 
+/* Local development */
+.ca-panel { background: var(--paper); border: 1px solid var(--line); border-radius: 6px; padding: 1rem 1.25rem; margin-bottom: 1.8rem; }
+.ca-panel p { margin: 0 0 0.8rem; max-width: 42rem; }
+.ca-panel .facts { margin: 0.9rem 0; font-size: 0.88rem; }
+.ca-panel .hint { margin-top: 0; }
+#view-development > .aside { margin-top: 1.5rem; }
+#view-development > .ca-panel { margin-top: 1.2rem; }
+.ca-panel .ca-state { font-weight: 600; margin-bottom: 0.2rem; }
+.ca-panel.trusted .ca-state { color: var(--good); }
+.ca-panel pre { background: #eef4fc; padding: 0.7rem 0.8rem; border-radius: 4px; font-family: var(--mono); font-size: 0.84rem; white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
+.dev-form { max-width: 44rem; margin-bottom: 1.8rem; }
+.dev-form .form-actions { justify-content: flex-start; }
+.dev-pass { max-width: 21rem; margin-top: 0.9rem; }
+code { font-family: var(--mono); font-size: 0.9em; }
+
 /* Forms */
 .form { max-width: 44rem; }
 fieldset { border: 0; border-top: 1px solid var(--line); margin: 0; padding: 1.3rem 0 1.5rem; min-width: 0; }

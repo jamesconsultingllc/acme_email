@@ -34,12 +34,41 @@ python3 gui.py
 Without `pywebview`, or with `--browser`, the interface opens in your default browser instead. It shows the certificates stored in the configuration directory with their expiry, lets you download the PKCS12 (`.pfx`) container, and guides you through the challenge for the interactive, IMAP, Thunderbird and Outlook authenticators.
 
 ```plaintext
-usage: gui.py [-h] [-c CONFIG_DIR] [-w WORK_DIR] [-l LOGS_DIR] [--port PORT] [--browser] [--no-open]
+usage: gui.py [-h] [-c CONFIG_DIR] [-w WORK_DIR] [-l LOGS_DIR] [--ca-dir CA_DIR] [--port PORT] [--browser] [--no-open]
 ```
 
 `gui.py` uses the same directories as `cli.py` (the current directory by default), so certificates obtained with either one appear in both. Run it from the source checkout, next to `cli.py`.
 
 The interface is served only on `127.0.0.1` and is reachable only through the one-time link printed at start-up. It runs the same code as `cli.py` on your computer: private keys, passphrases and mailbox passwords are never sent anywhere other than the mail and ACME servers you configure.
+
+## Certificates for local development
+`devcert.py` creates TLS certificates for sites you run on your own computer. It is separate from the S/MIME client and contacts no server: a certificate authority (CA) of your own signs the certificates, so they work for names no public CA accepts, such as `localhost`, `127.0.0.1` or `myapp.test`.
+
+```bash
+python3 devcert.py trust                                      # once: create the CA and trust it
+python3 devcert.py create localhost 127.0.0.1 ::1 '*.myapp.test'
+python3 devcert.py list
+```
+
+Each certificate comes as `fullchain.pem` and `key.pem`, and as `cert.pfx`. Running `create` again with the same names renews it in place. `untrust` removes the CA from the trust store. The same functions are under *Local development* in the graphical interface.
+
+For ASP.NET Core, point Kestrel at the files:
+
+```json
+{
+  "Kestrel": {
+    "Certificates": {
+      "Default": { "Path": "/path/to/fullchain.pem", "KeyPath": "/path/to/key.pem" }
+    }
+  }
+}
+```
+
+Notes:
+- **Keep `rootCA-key.pem` private.** Whoever has it can impersonate any site to a computer that trusts the CA. It is stored in a per-user directory (`~/.local/share/acme-email-devca`, `~/Library/Application Support/acme-email-devca` or `%LOCALAPPDATA%\acme-email-devca`), not in the project.
+- Names other than `localhost` need an entry in the hosts file or a DNS record pointing to your computer.
+- On Linux, `trust` uses `sudo`. Chrome and Firefox keep their own list there, which is updated if `certutil` (package `libnss3-tools` or `nss-tools`) is installed.
+- To use a certificate from a phone, container or WSL, install `rootCA.pem` there as well.
 
 ## How to use it
 The ACME Email S/MIME client, implemented in `cli.py`, utilizes the Certbot framework for managing ACME protocols. Although the official software lacks support for S/MIME certification, we've devised a workaround by bypassing certain procedures, primarily the Certificate Signature Request (CSR), to adhere to standard specifications.

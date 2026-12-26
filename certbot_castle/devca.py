@@ -1,0 +1,452 @@
+"""Local certificate authority for development TLS certificates.
+
+This is independent of the S/MIME client: nothing here talks to an ACME
+server. A root certificate is created once per user and trusted on this
+computer; it then signs certificates for any host name, including names no
+public CA would accept (localhost, 127.0.0.1, myapp.test).
+
+Whoever holds the root key can impersonate any site to a computer that trusts
+the root, so the key is kept in a per-user directory and never leaves it.
+"""
+
+import base64
+import datetime
+import getpass
+import glob
+import ipaddress
+import json
+import os
+import platform
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import pkcs12
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+CA_YEARS = 10
+# Apple platforms reject TLS certificates valid for longer than this.
+MAX_DAYS = 825
+RENEW_BEFORE_DAYS = 30
+
+_LABEL = re.compile(r'^(?!-)[a-z0-9_-]{1,63}(?<!-)$')
+_CERT_ID = re.compile(r'^[a-z0-9_][a-z0-9._-]*$')
+_LINUX_ANCHORS = [
+    # directory for extra roots, file name, refresh command
+    ('/usr/local/share/ca-certificates', '%s.crt', ['update-ca-certificates']),
+    ('/etc/pki/ca-trust/source/anchors', '%s.pem', ['update-ca-trust', 'extract']),
+    ('/etc/ca-certificates/trust-source/anchors', '%s.crt', ['trust', 'extract-compat']),
+]
+_LINUX_BUNDLES = ['/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-bundle.crt',
+                  '/etc/ssl/cert.pem']
+
+
+class DevCAError(Exception):
+    """The operation cannot be done; the message is shown to the user."""
+
+
+def default_dir():
+    """Per-user directory, so the root key cannot end up in a project checkout."""
+    if sys.platform.startswith('win'):
+        base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
+    elif sys.platform == 'darwin':
+        base = os.path.expanduser('~/Library/Application Support')
+    else:
+        base = os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share')
+    return os.path.join(base, 'acme-email-devca')
+
+
+def _now():
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+
+
+def _utc(cert, attr):
+    value = getattr(cert, attr + '_utc', None)
+    if value is None:
+        value = getattr(cert, attr).replace(tzinfo=datetime.timezone.utc)
+    return value
+
+
+def _write(path, data, mode=0o600):
+    """Replace a file atomically; it never exists with wider permissions."""
+    fd, temp = tempfile.mkstemp(dir=os.path.dirname(path))  # created 0600
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+        os.chmod(temp, mode)
+        os.replace(temp, path)
+    except BaseException:
+        os.unlink(temp)
+        raise
+
+
+def _read(path):
+    with open(path, 'rb') as f:
+        return f.read()
+
+
+def _key_pem(key):
+    return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                             serialization.NoEncryption())
+
+
+def _cert_pem(cert):
+    return cert.public_bytes(serialization.Encoding.PEM)
+
+
+def parse_names(values):
+    """Validate host names and IP addresses and return them normalised."""
+    names = []
+    for value in values:
+        value = str(value).strip()
+        if not value:
+            continue
+        try:
+            names.append(str(ipaddress.ip_address(value.strip('[]'))))
+            continue
+        except ValueError:
+            pass
+        if '/' in value or ':' in value or '@' in value:
+            raise DevCAError('"%s" is not a host name. Enter only the name, without '
+                             'https:// or a port.' % value)
+        name = value.rstrip('.').lower()
+        wildcard = name.startswith('*.')
+        host = name[2:] if wildcard else name
+        try:
+            host = host.encode('ascii').decode('ascii')
+        except UnicodeEncodeError:
+            try:
+                host = host.encode('idna').decode('ascii')
+            except UnicodeError:
+                raise DevCAError('"%s" is not a valid host name.' % value)
+        labels = host.split('.')
+        if len(host) > 253 or not all(_LABEL.match(label) for label in labels):
+            raise DevCAError('"%s" is not a valid host name.' % value)
+        if labels[-1].isdigit():
+            raise DevCAError('"%s" is not a valid IP address.' % value)
+        if wildcard and len(labels) < 2:
+            raise DevCAError('Browsers reject "%s". Use a wildcard with at least two '
+                             'labels after it, such as *.myapp.test.' % value)
+        names.append(('*.' if wildcard else '') + host)
+    names = list(dict.fromkeys(names))
+    if not names:
+        raise DevCAError('Enter at least one host name or IP address.')
+    return names
+
+
+def _san(name):
+    try:
+        return x509.IPAddress(ipaddress.ip_address(name))
+    except ValueError:
+        return x509.DNSName(name)
+
+
+def _cert_names(cert):
+    try:
+        san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    except x509.ExtensionNotFound:
+        return []
+    return [str(entry.value) for entry in san]
+
+
+class DevCA:
+    def __init__(self, directory=None):
+        self.dir = os.path.abspath(directory or default_dir())
+        self.root_path = os.path.join(self.dir, 'rootCA.pem')
+        self.root_key_path = os.path.join(self.dir, 'rootCA-key.pem')
+        self.certs_dir = os.path.join(self.dir, 'certs')
+        self._lock = threading.Lock()
+
+    # -- root ----------------------------------------------------------
+    def exists(self):
+        return os.path.isfile(self.root_path)
+
+    def root(self):
+        """The root certificate, or None before the first use."""
+        if not self.exists():
+            return None
+        return x509.load_pem_x509_certificate(_read(self.root_path))
+
+    def ensure_root(self):
+        with self._lock:
+            return self._ensure_root()
+
+    def _ensure_root(self):
+        has_cert, has_key = self.exists(), os.path.isfile(self.root_key_path)
+        if has_cert != has_key:
+            # Silently replacing half a CA would orphan the trusted root.
+            raise DevCAError('The development CA in %s is incomplete: %s is missing.' % (
+                self.dir, os.path.basename(self.root_key_path if has_cert else self.root_path)))
+        if has_cert:
+            return self.root()
+
+        os.makedirs(self.dir, mode=0o700, exist_ok=True)
+        key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+        owner = '%s@%s' % (getpass.getuser(), socket.gethostname())
+        name = x509.Name([
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, 'ACME Email development CA'),
+            x509.NameAttribute(NameOID.COMMON_NAME, ('Development CA %s' % owner)[:64]),
+        ])
+        now = _now()
+        ski = x509.SubjectKeyIdentifier.from_public_key(key.public_key())
+        cert = (
+            x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=365 * CA_YEARS))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(x509.KeyUsage(
+                digital_signature=False, content_commitment=False, key_encipherment=False,
+                data_encipherment=False, key_agreement=False, key_cert_sign=True,
+                crl_sign=True, encipher_only=False, decipher_only=False), critical=True)
+            .add_extension(ski, critical=False)
+            .sign(key, hashes.SHA256()))
+        _write(self.root_key_path, _key_pem(key))
+        _write(self.root_path, _cert_pem(cert), 0o644)
+        return cert
+
+    # -- certificates --------------------------------------------------
+    def _path(self, cert_id, *parts):
+        # Ids arrive from the browser; only plain directory names are allowed.
+        if not _CERT_ID.match(cert_id or '') or '..' in cert_id:
+            raise DevCAError('No such certificate.')
+        return os.path.join(self.certs_dir, cert_id, *parts)
+
+    def _load(self, cert_id):
+        try:
+            return x509.load_pem_x509_certificate(_read(self._path(cert_id, 'cert.pem')))
+        except (OSError, ValueError):
+            return None
+
+    def _pick_id(self, names):
+        """Reuse the directory of a certificate for the same names, else a new one."""
+        base = re.sub(r'[^a-z0-9._-]', '-', names[0].replace('*', '_wildcard')).lstrip('.-')
+        base = base or 'ipv6'
+        cert_id, number = base, 1
+        while os.path.exists(self._path(cert_id)):
+            cert = self._load(cert_id)
+            if cert is None or set(_cert_names(cert)) == set(names):
+                return cert_id
+            number += 1
+            cert_id = '%s-%d' % (base, number)
+        return cert_id
+
+    def issue(self, names, days=MAX_DAYS, passphrase=None):
+        """Create a certificate, or replace the one for the same names."""
+        names = parse_names(names)
+        if not 1 <= days <= MAX_DAYS:
+            raise DevCAError('The lifetime must be between 1 and %d days.' % MAX_DAYS)
+        with self._lock:
+            root = self._ensure_root()
+            root_key = serialization.load_pem_private_key(_read(self.root_key_path), password=None)
+            now = _now()
+            root_end = _utc(root, 'not_valid_after')
+            if root_end <= now:
+                raise DevCAError('The development CA has expired. Untrust it, delete %s and '
+                                 'start again.' % self.dir)
+            key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            cert = (
+                x509.CertificateBuilder()
+                .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, names[0][:64])]))
+                .issuer_name(root.subject)
+                .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                # A little in the past, for containers and VMs whose clock lags.
+                .not_valid_before(now - datetime.timedelta(hours=1))
+                .not_valid_after(min(root_end, now + datetime.timedelta(days=days, hours=-1)))
+                .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+                .add_extension(x509.KeyUsage(
+                    digital_signature=True, content_commitment=False, key_encipherment=True,
+                    data_encipherment=False, key_agreement=False, key_cert_sign=False,
+                    crl_sign=False, encipher_only=False, decipher_only=False), critical=True)
+                .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]),
+                               critical=False)
+                .add_extension(x509.SubjectAlternativeName([_san(n) for n in names]),
+                               critical=False)
+                .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()),
+                               critical=False)
+                .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                    root.public_key()), critical=False)
+                .sign(root_key, hashes.SHA256()))
+
+            cert_id = self._pick_id(names)
+            os.makedirs(self._path(cert_id), mode=0o700, exist_ok=True)
+            algorithm = (serialization.BestAvailableEncryption(passphrase.encode('utf-8'))
+                         if passphrase else serialization.NoEncryption())
+            pfx = pkcs12.serialize_key_and_certificates(
+                names[0].encode('utf-8'), key, cert, [root], algorithm)
+            _write(self._path(cert_id, 'key.pem'), _key_pem(key))
+            _write(self._path(cert_id, 'fullchain.pem'), _cert_pem(cert) + _cert_pem(root), 0o644)
+            _write(self._path(cert_id, 'cert.pfx'), pfx)
+            _write(self._path(cert_id, 'info.json'), json.dumps(
+                dict(pfx_passphrase=bool(passphrase))).encode('utf-8'), 0o644)
+            _write(self._path(cert_id, 'cert.pem'), _cert_pem(cert), 0o644)
+        return self.get(cert_id)
+
+    def get(self, cert_id):
+        path = self._path(cert_id)
+        if not os.path.isdir(path):
+            raise DevCAError('No such certificate.')
+        entry = dict(id=cert_id, dir=path)
+        for key, name in (('cert_path', 'fullchain.pem'), ('key_path', 'key.pem'),
+                          ('pfx_path', 'cert.pfx')):
+            entry[key] = os.path.join(path, name)
+        cert = self._load(cert_id)
+        if cert is None:
+            entry.update(status='unreadable', names=[cert_id])
+            return entry
+        try:
+            info = json.loads(_read(os.path.join(path, 'info.json')).decode('utf-8'))
+        except (OSError, ValueError):
+            info = {}
+        now, end = _now(), _utc(cert, 'not_valid_after')
+        status = 'valid'
+        if end <= now:
+            status = 'expired'
+        elif end <= now + datetime.timedelta(days=RENEW_BEFORE_DAYS):
+            status = 'expiring'
+        entry.update(
+            status=status, names=_cert_names(cert),
+            pfx_passphrase=bool(info.get('pfx_passphrase')),
+            not_before=_utc(cert, 'not_valid_before').isoformat(),
+            not_after=end.isoformat(), days_left=(end - now).days,
+            serial=format(cert.serial_number, 'x'),
+            fingerprint=cert.fingerprint(hashes.SHA256()).hex())
+        return entry
+
+    def list(self):
+        if not os.path.isdir(self.certs_dir):
+            return []
+        entries = [self.get(cert_id) for cert_id in sorted(os.listdir(self.certs_dir))
+                   if _CERT_ID.match(cert_id) and os.path.isdir(os.path.join(self.certs_dir, cert_id))]
+        return sorted(entries, key=lambda e: e.get('not_after') or '')
+
+    def delete(self, cert_id):
+        with self._lock:
+            path = self._path(cert_id)
+            if not os.path.isdir(path):
+                raise DevCAError('No such certificate.')
+            shutil.rmtree(path)
+
+    # -- trust ---------------------------------------------------------
+    def _anchor_name(self, root):
+        return 'acme-email-devca-%s' % root.fingerprint(hashes.SHA256()).hex()[:12]
+
+    def is_trusted(self):
+        """Whether this computer's own trust store accepts the root."""
+        root = self.root()
+        if root is None:
+            return False
+        if sys.platform.startswith('win'):
+            import ssl
+            der = root.public_bytes(serialization.Encoding.DER)
+            return any(item[0] == der for item in ssl.enum_certificates('ROOT'))
+        if sys.platform == 'darwin':
+            return _run(['security', 'verify-cert', '-c', self.root_path])[0]
+        body = base64.b64encode(root.public_bytes(serialization.Encoding.DER))
+        for bundle in _LINUX_BUNDLES:
+            try:
+                if body in _read(bundle).replace(b'\r', b'').replace(b'\n', b''):
+                    return True
+            except OSError:
+                continue
+        return False
+
+    def trust_commands(self, remove=False):
+        """Commands that change the system trust store, as argument lists."""
+        root = self.root()
+        if root is None:
+            raise DevCAError('There is no development CA yet.')
+        if sys.platform.startswith('win'):
+            if remove:
+                return [['certutil', '-user', '-delstore', 'Root', format(root.serial_number, 'x')]]
+            return [['certutil', '-user', '-addstore', 'Root', self.root_path]]
+        if sys.platform == 'darwin':
+            if remove:
+                return [['security', 'remove-trusted-cert', self.root_path]]
+            keychain = os.path.expanduser('~/Library/Keychains/login.keychain-db')
+            return [['security', 'add-trusted-cert', '-r', 'trustRoot', '-k', keychain,
+                     self.root_path]]
+        for directory, pattern, refresh in _LINUX_ANCHORS:
+            if os.path.isdir(directory) and shutil.which(refresh[0], path=_admin_path()):
+                target = os.path.join(directory, pattern % self._anchor_name(root))
+                change = (['rm', '-f', target] if remove else
+                          ['install', '-m', '644', self.root_path, target])
+                sudo = [] if os.geteuid() == 0 else ['sudo']
+                return [sudo + change, sudo + refresh]
+        raise DevCAError('Unknown trust store on this %s system. Add %s to it by hand.'
+                         % (platform.system(), self.root_path))
+
+    def set_trust(self, trusted=True, interactive=True):
+        """Add the root to the trust stores, or remove it.
+
+        Returns the commands left for the user to run, which happens on Linux
+        when sudo is needed and there is no terminal to ask on.
+        """
+        if trusted:
+            self.ensure_root()
+        commands = self.trust_commands(remove=not trusted)
+        if commands[0][0] == 'sudo' and not interactive:
+            self._set_nss_trust(trusted)
+            return commands if self.is_trusted() != trusted else []
+        if self.is_trusted() != trusted:
+            for command in commands:
+                ok, output = _run(command, capture=not interactive)
+                if not ok:
+                    raise DevCAError('The trust store was not changed: %s'
+                                     % (output or '%s failed.' % command[0]))
+        self._set_nss_trust(trusted)
+        return []
+
+    def _set_nss_trust(self, trusted):
+        """Chrome and Firefox on Linux keep their own list of roots."""
+        if not sys.platform.startswith('linux') or not shutil.which('certutil'):
+            return
+        name = self._anchor_name(self.root())
+        for database in nss_databases():
+            _run(['certutil', '-D', '-d', 'sql:' + database, '-n', name])
+            if trusted:
+                _run(['certutil', '-A', '-d', 'sql:' + database, '-t', 'C,,', '-n', name,
+                      '-i', self.root_path])
+
+    def state(self):
+        root = self.root()
+        return dict(exists=root is not None, trusted=self.is_trusted(), dir=self.dir,
+                    root_path=self.root_path,
+                    root_not_after=_utc(root, 'not_valid_after').isoformat() if root else None,
+                    root_fingerprint=root.fingerprint(hashes.SHA256()).hex() if root else None)
+
+
+def nss_databases():
+    home = os.path.expanduser('~')
+    found = []
+    for pattern in ('.pki/nssdb', '.mozilla/firefox/*',
+                    'snap/firefox/common/.mozilla/firefox/*', 'snap/chromium/current/.pki/nssdb'):
+        for path in glob.glob(os.path.join(glob.escape(home), pattern)):
+            if os.path.isfile(os.path.join(path, 'cert9.db')):
+                found.append(path)
+    return found
+
+
+def _admin_path():
+    return os.pathsep.join([os.environ.get('PATH', ''), '/usr/sbin', '/sbin'])
+
+
+def _run(command, capture=True):
+    """Run a command and return (succeeded, output)."""
+    env = dict(os.environ, PATH=_admin_path()) if os.name == 'posix' else None
+    try:
+        done = subprocess.run(
+            command, env=env, check=False, universal_newlines=True,
+            stdin=subprocess.DEVNULL if capture else None,
+            stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.STDOUT if capture else None)
+    except OSError as e:
+        return False, str(e)
+    return done.returncode == 0, (done.stdout or '').strip()
