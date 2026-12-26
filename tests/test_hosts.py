@@ -96,6 +96,23 @@ class HostsTest(unittest.TestCase):
         self.assertFalse(self.hosts.state(['off.test']))
         self.assertIsNone(self.hosts.state(['localhost']))
 
+    def test_conflicts_are_not_shown_as_pointing_here(self):
+        self.write(b'')
+        self.hosts.add(['a.test'])
+        self.assertTrue(self.hosts.state(['a.test']))
+        for other in (b'10.0.0.5 a.test\n', b'127.0.0.1 b.test\n10.0.0.5 b.test\n'):
+            self.write(self.read() + other)
+        self.assertFalse(self.hosts.state(['a.test']))
+        self.assertFalse(self.hosts.state(['b.test']))
+
+    def test_nothing_to_remove_needs_no_rights(self):
+        self.write(b'127.0.0.1 localhost\n')
+        with mock.patch.object(self.hosts, '_exclusive', side_effect=HostsError('denied')):
+            self.hosts.remove(['a.test'])
+            with self.assertRaises(HostsError):
+                self.hosts.add(['a.test'])
+        self.assertEqual(os.listdir(self.dir), ['hosts'])
+
     def test_unexpected_files_are_not_changed(self):
         for data in ((START + '\n').encode(), (END + '\n' + START + '\n').encode(),
                      (START + '\n' + END + '\n').encode() * 2, 'x'.encode('utf-16')):

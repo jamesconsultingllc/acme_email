@@ -338,12 +338,14 @@
         showError($('dev-error'), 'Enter the passphrase for the new .pfx, then create the certificate again.');
         devForm.elements.passphrase.focus();
       } }));
-      if (hosts.writable && (cert.hosts === false || cert.hosts_managed)) {
-        actions.appendChild(h('button', { type: 'button', class: 'btn',
-          text: cert.hosts ? 'Remove from hosts file' : 'Point to this computer', onclick: function () {
-            devAction('hosts', { id: cert.id, add: !cert.hosts }, $('dev-page-error'));
-          } }));
-      }
+      // Both when only some of the names are there.
+      var hostsButton = function (text, add) {
+        actions.appendChild(h('button', { type: 'button', class: 'btn', text: text, onclick: function () {
+          devAction('hosts', { id: cert.id, add: add }, $('dev-page-error'));
+        } }));
+      };
+      if (hosts.writable && cert.hosts === false) hostsButton('Point to this computer', true);
+      if (hosts.writable && cert.hosts_managed) hostsButton('Remove from hosts file', false);
     }
     actions.appendChild(h('button', { type: 'button', class: 'btn danger', text: 'Delete', onclick: function () {
       if (window.confirm('Delete the certificate and private key for ' + cert.names.join(', ') + '?')) {

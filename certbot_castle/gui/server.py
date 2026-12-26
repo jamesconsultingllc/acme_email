@@ -204,8 +204,13 @@ class App:
         with self.devca.exclusive():
             if use_hosts:
                 self.hosts.check(parse_names(names))  # before anything is created
+            previous = {entry['id']: entry['names'] for entry in self.devca.list()}
             cert = self.devca.issue(names, passphrase=passphrase)
-            return dict(cert, problems=self._hosts_problems(self.hosts.add, cert['names'], use_hosts))
+            # A damaged certificate can be replaced by one with other names.
+            dropped = [name for name in previous.get(cert['id'], []) if name not in cert['names']]
+            problems = self._hosts_problems(self.hosts.remove, self._only_in(cert['id'], dropped))
+            problems += self._hosts_problems(self.hosts.add, cert['names'], use_hosts)
+            return dict(cert, problems=problems)
 
     def delete_development(self, cert_id):
         with self.devca.exclusive():
@@ -224,6 +229,7 @@ class App:
         # The certificate file is not protected, so its names are checked again.
         names = parse_names(cert['names'])
         if wanted:
+            self.devca.save_names(cert_id)  # to find them when the certificate is deleted
             self.hosts.add(names)
         else:
             self.hosts.remove(names)

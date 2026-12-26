@@ -339,7 +339,7 @@ class DevCA:
             _write(self._path(cert_id, 'fullchain.pem'), _cert_pem(cert) + _cert_pem(root), 0o644)
             _write(self._path(cert_id, 'cert.pfx'), pfx)
             _write(self._path(cert_id, 'info.json'), json.dumps(
-                dict(pfx_passphrase=bool(passphrase))).encode('utf-8'), 0o644)
+                dict(pfx_passphrase=bool(passphrase), names=names)).encode('utf-8'), 0o644)
             _write(self._path(cert_id, 'cert.pem'), _cert_pem(cert), 0o644)
         return self.get(cert_id)
 
@@ -353,12 +353,9 @@ class DevCA:
             entry[key] = os.path.join(path, name)
         cert = self._load(cert_id)
         if cert is None:
-            entry.update(status='unreadable', names=[cert_id])
+            entry.update(status='unreadable', names=self._saved_names(cert_id) or [cert_id])
             return entry
-        try:
-            info = json.loads(_read(os.path.join(path, 'info.json')).decode('utf-8'))
-        except (OSError, ValueError):
-            info = {}
+        info = self._info(cert_id)
         now, end = _now(), _utc(cert, 'not_valid_after')
         status = 'valid'
         if end <= now:
@@ -373,6 +370,33 @@ class DevCA:
             serial=format(cert.serial_number, 'x'),
             fingerprint=cert.fingerprint(hashes.SHA256()).hex())
         return entry
+
+    def _info(self, cert_id):
+        try:
+            info = json.loads(_read(self._path(cert_id, 'info.json')).decode('utf-8'))
+        except (OSError, ValueError):
+            return {}
+        return info if isinstance(info, dict) else {}
+
+    def _saved_names(self, cert_id):
+        names = self._info(cert_id).get('names')
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            return None
+        try:
+            return parse_names(names)
+        except DevCAError:
+            return None
+
+    def save_names(self, cert_id):
+        """Keep the names apart from the certificate, in case it cannot be read later.
+
+        issue() does this too; certificates from earlier versions lack it.
+        """
+        with self.exclusive():
+            entry = self.get(cert_id)
+            if entry['status'] != 'unreadable' and self._saved_names(cert_id) != entry['names']:
+                _write(self._path(cert_id, 'info.json'), json.dumps(
+                    dict(self._info(cert_id), names=entry['names'])).encode('utf-8'), 0o644)
 
     def list(self):
         entries = [self.get(cert_id) for cert_id in self._ids()]

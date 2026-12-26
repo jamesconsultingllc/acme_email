@@ -127,11 +127,11 @@ class HostsFile:
         if not usable:
             return None
         _, before, block, after = self._read()
-        there = set(self._names(block))
-        for address, listed in _entries(before + after):
-            if _is_loopback(address):
-                there.update(listed)
-        return set(usable) <= there
+        try:
+            covered = self._outside(before + after, usable)
+        except HostsError:  # add() refuses these too, and says why
+            return False
+        return set(usable) <= covered.union(self._names(block))
 
     def check(self, names):
         """Raise HostsError when add() would refuse the names."""
@@ -145,6 +145,8 @@ class HostsFile:
             current += [name for name in names if name not in current and name not in covered]
 
     def remove(self, names):
+        if set(names).isdisjoint(self.names()):
+            return  # nothing to change, so no rights are needed either
         with self._changing() as (_, _, current):
             current[:] = [name for name in current if name not in names]
 

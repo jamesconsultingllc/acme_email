@@ -742,6 +742,34 @@ class GuiTest(unittest.TestCase):
         self.assertIn('Antivirus', made['problems'][0])
         self.assertEqual(listed()['d.test'], False)
 
+    def test_damaged_certificates_leave_no_hosts_entries(self):
+        def post(action, **body):
+            response, data = self.call('POST', '/api/dev/' + action, body)
+            self.assertIn(response.status, (200, 201), data)
+            self.assertEqual(json.loads(data).get('problems'), [])
+            return json.loads(data)
+
+        def damage(cert):
+            with open(os.path.join(cert['dir'], 'cert.pem'), 'wb') as f:
+                f.write(b'x')
+        with open(self.app.hosts.path, 'wb'):
+            pass
+        post('create', names=['keep.test'], hosts=True)
+        first = post('create', names=['a.test', 'b.test', 'keep.test'], hosts=True)
+        damage(first)
+        post('delete', id=first['id'])
+        self.assertEqual(self.app.hosts.names(), ['keep.test'])
+        # As made by an earlier version, which did not save the names.
+        old = post('create', names=['c.test', 'd.test'])
+        with open(os.path.join(old['dir'], 'info.json'), 'w', encoding='utf-8') as f:
+            f.write('{"pfx_passphrase": true}')
+        post('hosts', id=old['id'], add=True)
+        self.assertTrue(self.app.devca.get(old['id'])['pfx_passphrase'])
+        damage(old)
+        # A new certificate takes the place of the damaged one.
+        self.assertEqual(post('create', names=['c.test'], hosts=True)['id'], old['id'])
+        self.assertEqual(self.app.hosts.names(), ['keep.test', 'c.test'])
+
     def test_failure_and_cancel(self):
         body = dict(command='cert', emails=['me@example.com'], agree_tos=True, dry_run=True)
         job_id = json.loads(self.call('POST', '/api/jobs', body)[1])['id']
