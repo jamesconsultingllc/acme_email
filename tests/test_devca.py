@@ -215,15 +215,50 @@ class MoveTest(unittest.TestCase):
     def test_move_while_another_waits(self):
         ca, other = DevCA(), DevCA()
         ca.ensure_root()
-        issued = []
-        thread = threading.Thread(target=lambda: issued.append(other.issue(['late.test'])))
-        with ca.exclusive():
-            thread.start()
+        real_copy, real_open, issued, ready = devca._copy, devca._lock_dir, [], threading.Event()
+        locked = []
+
+        def lock(directory, deadline):
+            ready.set()
+            f = real_open(directory, deadline)
+            locked.append(directory)
+            return f
+
+        def issue():
+            issued.append(other.issue(['late.test']))
+        thread = threading.Thread(target=issue)
+
+        def copy(source, target):
+            if not thread.ident:
+                ready.clear()
+                thread.start()
+                self.assertTrue(ready.wait(10))
+            real_copy(source, target)
+        with mock.patch.object(devca, '_lock_dir', lock), mock.patch.object(devca, '_copy', copy):
             ca.move(self.new)
-        thread.join(20)
+            other.list()  # must not redirect the waiting thread to a folder it has not locked
+            thread.join(20)
+        self.assertEqual(locked[-1], self.new)
         self.assertTrue(issued[0]['dir'].startswith(self.new))
         self.assertEqual(other.root(), ca.root())
         self.assertFalse(os.path.exists(os.path.join(self.home, 'rootCA.pem')))
+
+    def test_reading_does_not_redirect_a_change(self):
+        ca, other = DevCA(), DevCA()
+        ca.ensure_root()
+        ca.move(self.new)
+        with other._lock:  # as a thread that waits for the folder does
+            thread = threading.Thread(target=other.list)
+            thread.start()
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(other.dir, self.home)
+        self.assertEqual(other.state()['dir'], self.new)
+
+    def test_no_move_inside_exclusive(self):
+        ca = DevCA()
+        with ca.exclusive(), self.assertRaises(RuntimeError):
+            ca.move(self.new)
 
     def test_failed_move_changes_nothing(self):
         ca = DevCA()

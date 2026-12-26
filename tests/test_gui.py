@@ -453,6 +453,11 @@ class GuiTest(unittest.TestCase):
                 response, data = self.call('POST', '/api/dev/folder', dict(path=chosen))
                 self.assertEqual((response.status, json.loads(data)['error']), (400, 'Protected.'))
                 self.assertEqual(os.listdir(os.path.join(program, 'empty')), [])
+            os.makedirs(os.path.join(base, 'unreadable'))
+            with mock.patch('os.listdir', side_effect=PermissionError('no access')):
+                response, data = self.call('POST', '/api/dev/folder', dict(path=base + '/unreadable'))
+            self.assertEqual(response.status, 400)
+            self.assertIn('no access', json.loads(data)['error'])
             shutil.rmtree(os.path.join(base, 'again'))  # such as a drive that is not connected
             response, data = self.call('GET', '/api/dev')
             self.assertEqual(response.status, 400)

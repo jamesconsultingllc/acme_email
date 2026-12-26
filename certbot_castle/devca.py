@@ -304,7 +304,20 @@ class DevCA:
             raise DevCAError('%s does not name a folder.' % path)
         return located
 
+    def _refresh(self):
+        """Follow a move before reading, without waiting for a change in progress.
+
+        Another thread that is changing the CA must keep the folder it has locked.
+        """
+        if self._lock.acquire(blocking=False):
+            try:
+                if not self._held:
+                    self._follow()
+            finally:
+                self._lock.release()
+
     def _follow(self):
+        """Call with self._lock held."""
         located = self._located()
         if located != self.dir:
             self._use(located)
@@ -355,6 +368,14 @@ class DevCA:
         if self.home is None:
             raise DevCAError('The folder was chosen with --ca-dir, so it cannot be changed here.')
         target = self.home if _same_path(target, self.home) else os.path.abspath(target)
+        with self._lock:
+            if self._held:
+                # The caller would go on with only the old folder locked.
+                raise RuntimeError('move() cannot be called inside exclusive().')
+            return self._move(target)
+
+    def _move(self, target):
+        """Call with self._lock held."""
         with self.exclusive():
             old = self.dir
             if _same_path(target, old):
@@ -613,7 +634,7 @@ class DevCA:
                     dict(self._info(cert_id), names=entry['names'])).encode('utf-8'), 0o644)
 
     def list(self):
-        self._follow()
+        self._refresh()
         entries = [self.get(cert_id) for cert_id in self._ids()]
         return sorted(entries, key=lambda e: e.get('not_after') or '')
 
@@ -727,7 +748,7 @@ class DevCA:
         return problems
 
     def state(self):
-        self._follow()
+        self._refresh()
         root = self.root()
         return dict(exists=root is not None, trusted=self.is_trusted(), dir=self.dir,
                     can_move=self.home is not None,

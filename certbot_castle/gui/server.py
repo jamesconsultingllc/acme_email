@@ -194,13 +194,16 @@ class App:
             def check(folder):
                 return folders.check_new_folder(folder, self.devca.dir, self.protected,
                                                 'folder for development certificates')
-            new = check(path)
-            # A folder used for something else gets a private one inside it.
-            name = os.path.basename(default_dir())
-            if new == os.path.realpath(self.config_dir) or (
-                    os.path.basename(new) != name and os.path.isdir(new) and os.listdir(new)):
-                new = check(os.path.join(new, name))  # it could be a link to somewhere else
-            problem = self.devca.move(new)
+            try:
+                new = check(path)
+                # A folder used for something else gets a private one inside it.
+                name = os.path.basename(default_dir())
+                if new == os.path.realpath(self.config_dir) or (
+                        os.path.basename(new) != name and os.path.isdir(new) and os.listdir(new)):
+                    new = check(os.path.join(new, name))  # it could be a link to somewhere else
+                problem = self.devca.move(new)
+            except OSError as e:
+                raise JobError('Could not use that folder: %s' % e)
         return dict(dir=self.devca.dir, problems=[problem] if problem else [])
 
     def development(self):
