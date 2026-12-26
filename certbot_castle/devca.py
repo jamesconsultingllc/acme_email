@@ -40,6 +40,7 @@ RENEW_BEFORE_DAYS = 30
 LOCK_TIMEOUT = 30  # seconds to wait for another process using the same CA
 # In the default directory: names the directory in use, once the CA was moved.
 LOCATION_FILE = 'location'
+LOCK_FILE = '.lock'
 _CONTENTS = ('rootCA-key.pem', 'rootCA.pem', 'certs')
 
 _LABEL = re.compile(r'^(?!-)[a-z0-9_-]{1,63}(?<!-)$')
@@ -166,6 +167,40 @@ def try_lock(f):
     return True
 
 
+def _lock_dir(directory, deadline):
+    """Lock a CA directory, creating it if needed. Closing the returned file unlocks it."""
+    path = os.path.join(directory, LOCK_FILE)
+    while True:
+        if not os.path.isdir(directory):
+            _create_private(directory)
+        f = None
+        try:
+            f = open(path, 'a+b')
+            # A lock on a file that a move has deleted meanwhile would protect nothing.
+            if try_lock(f) and os.path.samestat(os.fstat(f.fileno()), os.stat(path)):
+                return f
+        except FileNotFoundError:
+            pass
+        except BaseException:
+            if f:
+                f.close()
+            raise
+        if f:
+            f.close()
+        if time.monotonic() >= deadline:
+            raise DevCAError('Another program is using the development CA in %s. '
+                             'Try again when it has finished.' % directory)
+        time.sleep(0.05)
+
+
+def _discard(directory):
+    """Remove a CA directory that holds nothing but its lock file."""
+    with contextlib.suppress(OSError):
+        if os.listdir(directory) == [LOCK_FILE]:
+            os.remove(os.path.join(directory, LOCK_FILE))
+        os.rmdir(directory)
+
+
 def _read(path):
     with open(path, 'rb') as f:
         return f.read()
@@ -252,7 +287,7 @@ class DevCA:
         self.root_path = os.path.join(self.dir, 'rootCA.pem')
         self.root_key_path = os.path.join(self.dir, 'rootCA-key.pem')
         self.certs_dir = os.path.join(self.dir, 'certs')
-        self.lock_path = os.path.join(self.dir, '.lock')
+        self.lock_path = os.path.join(self.dir, LOCK_FILE)
 
     def _located(self):
         """The directory in use now, which another program may have changed."""
@@ -301,15 +336,8 @@ class DevCA:
         deadline = time.monotonic() + LOCK_TIMEOUT
         while True:
             self._follow()
-            if not os.path.isdir(self.dir):
-                _create_private(self.dir)
-            f = open(self.lock_path, 'a+b')
+            f = _lock_dir(self.dir, deadline)
             try:
-                while not try_lock(f):
-                    if time.monotonic() >= deadline:
-                        raise DevCAError('Another program is using the development CA in %s. '
-                                         'Try again when it has finished.' % self.dir)
-                    time.sleep(0.05)
                 if self._located() == self.dir:
                     return f
             except BaseException:
@@ -327,51 +355,71 @@ class DevCA:
         if self.home is None:
             raise DevCAError('The folder was chosen with --ca-dir, so it cannot be changed here.')
         target = self.home if _same_path(target, self.home) else os.path.abspath(target)
-        location = os.path.join(self.home, LOCATION_FILE)
         with self.exclusive():
             old = self.dir
             if _same_path(target, old):
                 raise DevCAError('The development certificates are already in %s.' % old)
-            names = [name for name in _CONTENTS if os.path.lexists(os.path.join(old, name))]
-            existed, copied = os.path.isdir(target), []
-            taken = os.listdir(target) if existed else []
-            if target == self.home:  # keeps the location and lock files
-                taken = [name for name in taken if name in _CONTENTS]
-            if taken:
-                raise DevCAError('%s is not empty. Choose another folder.' % target)
+            self._check_empty(target)
+            existed = os.path.isdir(target)
             try:
-                _create_private(target)
-                for name in names:
-                    copied.append(os.path.join(target, name))
-                    _copy(os.path.join(old, name), copied[-1])
-                if target == self.home:
-                    os.remove(location)
-                else:
-                    os.makedirs(self.home, exist_ok=True)
-                    _write(location, target.encode('utf-8'))
-            except (OSError, shutil.Error, DevCAError) as e:
-                for path in copied:
-                    with contextlib.suppress(OSError):
-                        _remove(path)
+                # Locked until the move is done or undone, so that no other program can
+                # create a CA there meanwhile, and only files made here are removed.
+                with _lock_dir(target, time.monotonic() + LOCK_TIMEOUT):
+                    try:
+                        self._check_empty(target)
+                        _create_private(target)
+                        left = self._move_contents(old, target)
+                    except BaseException:
+                        if not existed:
+                            _discard(target)
+                        raise
+                    self._use(target)
+            except OSError as e:
                 if not existed:
-                    with contextlib.suppress(OSError):
-                        os.rmdir(target)
+                    _discard(target)
                 raise DevCAError('Could not move the development certificates to %s: %s' % (target, e))
-            left = []
-            for name in names:
-                try:
-                    _remove(os.path.join(old, name))
-                except OSError:
-                    left.append(name)
-            self._use(target)
+            if old != self.home:
+                _discard(old)
         if old != self.home:
-            with contextlib.suppress(OSError):
-                os.remove(os.path.join(old, '.lock'))
-                os.rmdir(old)
+            _discard(old)  # Windows cannot delete the lock file while it is open
         if left:
             return ('The development certificates were moved, but the old copy in %s could not be '
                     'deleted completely. Delete these yourself: %s.' % (old, ', '.join(left)))
         return None
+
+    def _check_empty(self, target):
+        taken = os.listdir(target) if os.path.isdir(target) else []
+        if target == self.home:  # the location file stays there
+            taken = [name for name in taken if name in _CONTENTS]
+        if any(name != LOCK_FILE for name in taken):
+            raise DevCAError('%s is not empty. Choose another folder.' % target)
+
+    def _move_contents(self, old, target):
+        """Call with both folders locked. Returns the names that are still in the old one."""
+        location = os.path.join(self.home, LOCATION_FILE)
+        names = [name for name in _CONTENTS if os.path.lexists(os.path.join(old, name))]
+        copied = []
+        try:
+            for name in names:
+                copied.append(os.path.join(target, name))
+                _copy(os.path.join(old, name), copied[-1])
+            if target == self.home:
+                os.remove(location)
+            else:
+                os.makedirs(self.home, exist_ok=True)
+                _write(location, target.encode('utf-8'))
+        except BaseException:
+            for path in copied:
+                with contextlib.suppress(OSError):
+                    _remove(path)
+            raise
+        left = []
+        for name in names:
+            try:
+                _remove(os.path.join(old, name))
+            except OSError:
+                left.append(name)
+        return left
 
     # -- root ----------------------------------------------------------
     def exists(self):
@@ -570,11 +618,8 @@ class DevCA:
         return sorted(entries, key=lambda e: e.get('not_after') or '')
 
     def delete(self, cert_id):
-        path = self._path(cert_id)
-        if not os.path.isdir(path):
-            raise DevCAError('No such certificate.')
         with self.exclusive():
-            path = self._path(cert_id)  # deleted or moved while waiting
+            path = self._path(cert_id)
             if not os.path.isdir(path):
                 raise DevCAError('No such certificate.')
             shutil.rmtree(path)

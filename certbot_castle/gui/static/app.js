@@ -320,12 +320,12 @@
     }
   }
 
+  function isIP(name) { return /^[\d.]+$/.test(name) || name.indexOf(':') >= 0; }
+
   /** The address to open: a real name if there is one, else what a wildcard or IP gives. */
   function devHost(names) {
-    var isIP = function (name) { return /^[\d.]+$/.test(name) || name.indexOf(':') >= 0; };
     var name = names.filter(function (n) { return n.indexOf('*') < 0 && !isIP(n); })[0] ||
       names.filter(function (n) { return n.indexOf('*') === 0; })[0] || names[0];
-    if (name.indexOf(':') >= 0) return '[' + name + ']';
     return name.replace('*', 'app');
   }
 
@@ -337,7 +337,11 @@
 
   /** How to use the certificate, with its own paths filled in. */
   function devUsage(cert, ca) {
-    var host = 'https://' + devHost(cert.names);
+    var name = devHost(cert.names);
+    var host = 'https://' + (name.indexOf(':') >= 0 ? '[' + name + ']' : name);
+    // Names lead to 127.0.0.1. An app has to listen on any other address itself.
+    var address = isIP(name) ? name : '127.0.0.1';
+    var ownAddress = address !== '127.0.0.1' && address !== '::1';
     var kestrel = { Kestrel: { Certificates: { Default: { Path: cert.cert_path, KeyPath: cert.key_path } } } };
     var vite = [
       "import { readFileSync } from 'node:fs'",
@@ -347,7 +351,7 @@
       'export default defineConfig({',
       '  plugins: [react()],',
       '  server: {',
-      "    host: '127.0.0.1',",
+      "    host: '" + address + "',",
       '    port: 5173,',
       '    https: {',
       '      cert: readFileSync(' + JSON.stringify(cert.cert_path) + '),',
@@ -363,6 +367,7 @@
     steps.appendChild(h('li', { text: 'After you renew the certificate, restart your app. The paths stay the same.' }));
     return h('details', { class: 'usage' }, h('summary', { text: 'How to use it' }), steps,
       example('ASP.NET Core', 'appsettings.Development.json', JSON.stringify(kestrel, null, 2),
+        (ownAddress ? 'In Properties/launchSettings.json, change localhost in the https address of applicationUrl to ' + host.slice(8) + '. ' : '') +
         'Run "dotnet run --launch-profile https". Then open ' + host + ':PORT, where PORT is the https port in Properties/launchSettings.json.'),
       example('React with Vite', 'vite.config.js or vite.config.ts', vite,
         'Run "npm run dev". Then open ' + host + ':5173.'));

@@ -140,15 +140,17 @@ class App:
         parts = [unquote(p) for p in path.split('/')[1:]]
         if parts == ['api', 'dev', 'root']:
             # Only the certificate; the root key is never served.
-            if not self.devca.exists():
-                raise NotFound('There is no development CA yet.')
-            return _read_file(self.devca.root_path), 'rootCA.crt', 'application/x-x509-ca-cert'
+            with self.devca.exclusive():  # finds a CA that was moved, and keeps it there
+                if not self.devca.exists():
+                    raise NotFound('There is no development CA yet.')
+                return _read_file(self.devca.root_path), 'rootCA.crt', 'application/x-x509-ca-cert'
         if len(parts) == 4 and parts[:2] == ['api', 'dev'] and parts[3] == 'pfx':
-            try:
-                cert = self.devca.get(parts[2])
-            except DevCAError as e:
-                raise NotFound(str(e))
-            return _read_file(cert['pfx_path']), '%s.pfx' % cert['id'], 'application/x-pkcs12'
+            with self.devca.exclusive():
+                try:
+                    cert = self.devca.get(parts[2])
+                except DevCAError as e:
+                    raise NotFound(str(e))
+                return _read_file(cert['pfx_path']), '%s.pfx' % cert['id'], 'application/x-pkcs12'
         if len(parts) == 4 and parts[:2] == ['api', 'certificates'] and parts[3] in ('pfx', 'cer'):
             name = parts[2]
             # Only names of known lineages are accepted, never a raw path.
@@ -189,13 +191,15 @@ class App:
     def move_development(self, path):
         """Move the development CA and its certificates to the folder the user asked for."""
         with self.folder_lock:
-            new = folders.check_new_folder(path, self.devca.dir, self.protected,
-                                           'folder for development certificates')
+            def check(folder):
+                return folders.check_new_folder(folder, self.devca.dir, self.protected,
+                                                'folder for development certificates')
+            new = check(path)
             # A folder used for something else gets a private one inside it.
             name = os.path.basename(default_dir())
             if new == os.path.realpath(self.config_dir) or (
                     os.path.basename(new) != name and os.path.isdir(new) and os.listdir(new)):
-                new = os.path.join(new, name)
+                new = check(os.path.join(new, name))  # it could be a link to somewhere else
             problem = self.devca.move(new)
         return dict(dir=self.devca.dir, problems=[problem] if problem else [])
 
@@ -455,7 +459,10 @@ def _make_handler(app):
                 return self._json(dict(certificates=certs.list_certificates(app.config_dir)))
 
             if path == '/api/dev':
-                return self._json(app.development())
+                try:
+                    return self._json(app.development())
+                except (DevCAError, OSError) as e:  # such as a folder on a missing drive
+                    return self._error(400, str(e))
 
             parts = [unquote(p) for p in path.split('/')[1:]]
             if len(parts) == 3 and parts[:2] == ['api', 'jobs']:

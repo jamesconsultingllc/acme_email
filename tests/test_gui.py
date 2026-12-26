@@ -436,6 +436,27 @@ class GuiTest(unittest.TestCase):
             self.assertEqual(after['ca']['root_fingerprint'], before['ca']['root_fingerprint'])
             self.assertEqual(after['certificates'][0]['fingerprint'], cert['fingerprint'])
             self.assertEqual(self.download('/api/dev/localhost/pfx')[0].status, 200)
+            # Another running copy moves it: downloads still work without a reload.
+            DevCA().move(os.path.join(base, 'moved'))
+            self.assertEqual(self.download('/api/dev/root')[0].status, 200)
+            DevCA().move(os.path.join(base, 'again'))
+            self.assertEqual(self.download('/api/dev/localhost/pfx')[0].status, 200)
+            # A link must not lead the key into a protected folder.
+            chosen, program = os.path.join(base, 'chosen'), os.path.join(base, 'program')
+            os.makedirs(chosen)
+            os.makedirs(os.path.join(program, 'empty'))
+            with open(os.path.join(chosen, 'file'), 'w'):
+                pass
+            self.app.protected.append((program, 'Protected.'))
+            if os.name != 'nt':
+                os.symlink(os.path.join(program, 'empty'), os.path.join(chosen, 'acme-email-devca'))
+                response, data = self.call('POST', '/api/dev/folder', dict(path=chosen))
+                self.assertEqual((response.status, json.loads(data)['error']), (400, 'Protected.'))
+                self.assertEqual(os.listdir(os.path.join(program, 'empty')), [])
+            shutil.rmtree(os.path.join(base, 'again'))  # such as a drive that is not connected
+            response, data = self.call('GET', '/api/dev')
+            self.assertEqual(response.status, 400)
+            self.assertIn('cannot be found', json.loads(data)['error'])
 
     def test_change_folder_validation(self):
         a_file = os.path.join(self.dir, 'file.txt')

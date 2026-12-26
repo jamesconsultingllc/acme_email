@@ -259,6 +259,44 @@ class MoveTest(unittest.TestCase):
                 call()
         self.assertFalse(os.path.exists(self.new))
 
+    def test_target_is_locked_during_the_move(self):
+        ca = DevCA()
+        ca.ensure_root()
+        real, tried = devca._copy, []
+
+        def copy(source, target):
+            with mock.patch.object(devca, 'LOCK_TIMEOUT', 0.1):
+                try:
+                    DevCA(self.new).ensure_root()
+                except DevCAError as e:
+                    tried.append(str(e))
+            real(source, target)
+        with mock.patch.object(devca, '_copy', copy):
+            ca.move(self.new)
+        self.assertEqual(len(tried), 2)
+        self.assertEqual(DevCA(self.new).root(), ca.root())
+
+    def test_target_taken_just_before_the_lock(self):
+        ca = DevCA()
+        ca.ensure_root()
+        real = devca._lock_dir
+
+        def lock(directory, deadline):
+            if directory == self.new and not os.path.exists(self.new):
+                os.makedirs(os.path.join(self.new, 'certs'))
+            return real(directory, deadline)
+        with mock.patch.object(devca, '_lock_dir', lock), self.assertRaisesRegex(DevCAError, 'not empty'):
+            ca.move(self.new)
+        self.assertTrue(os.path.isdir(os.path.join(self.new, 'certs')))
+        self.assertTrue(DevCA().exists())
+
+    def test_delete_after_another_instance_moved_it(self):
+        ca, other = DevCA(), DevCA()
+        cert_id = ca.issue(['localhost'])['id']
+        ca.move(self.new)
+        other.delete(cert_id)
+        self.assertEqual(ca.list(), [])
+
     def test_leftovers_are_reported(self):
         ca = DevCA()
         ca.issue(['localhost'])
