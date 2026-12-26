@@ -447,7 +447,7 @@ class GuiTest(unittest.TestCase):
 
         # Once stopping, nothing new starts.
         self.assertEqual(self.call('POST', '/api/stop', dict(idle_only=True))[0].status, 200)
-        self.assertTrue(self.app.stopping.is_set())
+        self.assertTrue(self.app.stopping.wait(5))  # set just after the reply is sent
         response, data = self.call('POST', '/api/jobs', body)
         self.assertEqual(response.status, 400)
         self.assertIn('stopping', json.loads(data)['error'])
@@ -599,22 +599,40 @@ class GuiTest(unittest.TestCase):
             self.assertFalse(gui.open_window(self.app))
         self.assertIn('QT or GTK', output.call_args[0][0])
 
-    def test_long_jobs_keep_their_questions(self):
-        job = jobs.Job('cert', 'x')
+    def test_long_jobs_keep_what_the_user_needs(self):
+        response = [dict(type='output', text=text) for text in (
+            '-----BEGIN ACME RESPONSE-----', 'abc', '-----END ACME RESPONSE-----')]
+        for noise in ('log', 'output', 'notify'):
+            with self.subTest(noise=noise), mock.patch.object(jobs, 'MAX_EVENTS', 100):
+                job = jobs.Job('cert', 'x')
+                for number in range(100):  # the history is already full
+                    job.add(dict(type=noise, text='old %d' % number))
+                job.add(dict(type='prompt', id=1))
+                job.add(dict(type='answered', id=1))
+                for event in response:
+                    job.add(event)
+                    job.add(dict(type='log', text='between'))
+                job.pending_prompt = 2
+                job.add(dict(type='prompt', id=2))
+                for number in range(500):
+                    job.add(dict(type=noise, text=str(number)))
+                    self.assertLessEqual(len(job.events), 100)
+                seen = job.snapshot()
+                kept = [e for e in seen['events'] if e in response]
+                self.assertEqual(kept, response)
+                self.assertIn(dict(type='prompt', id=2), seen['events'])
+                self.assertEqual(seen['events'][-1]['text'], '499')
+                job.add(dict(type='output', text='last'))
+                self.assertEqual(job.snapshot(seen['next'])['events'], [dict(type='output', text='last')])
+        # Even responses and answered questions cannot grow without limit.
         with mock.patch.object(jobs, 'MAX_EVENTS', 100):
-            job.add(dict(type='prompt', id=1))
-            for number in range(250):
-                job.add(dict(type='log', text=str(number)))
-            seen = job.snapshot()
-            job.add(dict(type='prompt', id=2))
-            job.add(dict(type='output', text='last'))
-        self.assertLessEqual(len(seen['events']), 100)
-        self.assertEqual(seen['events'][0], dict(type='prompt', id=1))
-        self.assertEqual(seen['events'][-1]['text'], '249')
-        self.assertEqual(seen['next'], 251)
-        later = job.snapshot(seen['next'])
-        self.assertEqual(later['events'], [dict(type='prompt', id=2), dict(type='output', text='last')])
-        self.assertEqual(job.snapshot(later['next'])['events'], [])
+            job = jobs.Job('cert', 'x')
+            for number in range(300):
+                job.pending_prompt = number
+                for event in [dict(type='prompt', id=number)] + response:
+                    job.add(event)
+                    self.assertLessEqual(len(job.events), 100)
+        self.assertEqual(job.snapshot()['events'][-4:], [dict(type='prompt', id=299)] + response)
 
     def test_development_certificates(self):
         self.assertFalse(json.loads(self.call('GET', '/api/dev')[1])['ca']['exists'])

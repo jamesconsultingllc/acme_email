@@ -19,7 +19,8 @@ USAGES = ('digitalSignature', 'contentCommitment', 'keyEncipherment')
 REASONS = ('unspecified', 'keycompromise', 'affiliationchanged', 'superseded',
            'cessationofoperation')
 SMTP_METHODS = ('STARTTLS', 'SSL', 'plain')
-MAX_EVENTS = 5000  # kept per job; the oldest log and output lines go first
+MAX_EVENTS = 5000  # kept per job; see Job._drop_old
+RESPONSE_START, RESPONSE_END = '-----BEGIN ACME RESPONSE-----', '-----END ACME RESPONSE-----'
 
 
 class JobError(Exception):
@@ -192,8 +193,9 @@ class Job:
         self.title = title
         self.status = 'running'
         self.error = None
-        self.events = []  # (number, event); numbers only grow, so pages can resume
+        self.events = []  # (number, event, rank); numbers only grow, so pages can resume
         self.next_event = 0
+        self._in_response = False
         self.pending_prompt = None
         self.started = time.time()
         self.finished = None
@@ -204,21 +206,35 @@ class Job:
 
     def add(self, event):
         with self.lock:
-            self.events.append((self.next_event, event))
+            self.events.append((self.next_event, event, self._rank(event)))
             self.next_event += 1
             if len(self.events) > MAX_EVENTS:
-                self._drop_old_lines()
+                self._drop_old()
 
-    def _drop_old_lines(self):
-        """Make room, but never drop a question or its answer."""
+    def _rank(self, event):
+        """How soon an event may be dropped: 0 first. Call with self.lock held."""
+        if event.get('type') == 'log':
+            return 0
+        if event.get('type') != 'output':
+            return 1
+        # The user has to send the challenge response, so its lines are kept longest.
+        text = event.get('text', '')
+        inside = self._in_response or RESPONSE_START in text
+        self._in_response = inside and RESPONSE_END not in text
+        return 2 if inside else 0
+
+    def _drop_old(self):
+        """Make room among the older half of the events. Call with self.lock held.
+
+        Log lines go first, then messages and answered questions, and only then
+        challenge responses. The question that waits for an answer always stays.
+        """
         excess = len(self.events) - MAX_EVENTS + MAX_EVENTS // 10
-        kept = []
-        for number, event in self.events:
-            if excess > 0 and event.get('type') in ('log', 'output'):
-                excess -= 1
-            else:
-                kept.append((number, event))
-        self.events = kept
+        older = self.events[:len(self.events) // 2]
+        droppable = sorted((rank, number) for number, event, rank in older
+                           if event.get('type') != 'prompt' or event.get('id') != self.pending_prompt)
+        dropped = {number for _, number in droppable[:excess]}
+        self.events = [entry for entry in self.events if entry[0] not in dropped]
 
     def snapshot(self, since=0):
         with self.lock:
@@ -227,7 +243,7 @@ class Job:
                         pending_prompt=self.pending_prompt,
                         started=self.started, finished=self.finished,
                         next=self.next_event,
-                        events=[event for number, event in self.events if number >= since])
+                        events=[event for number, event, _ in self.events if number >= since])
 
     def summary(self):
         data = self.snapshot(since=self.next_event)
