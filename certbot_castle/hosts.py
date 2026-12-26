@@ -9,6 +9,9 @@ import ipaddress
 import os
 import sys
 import threading
+import time
+
+from certbot_castle.devca import LOCK_TIMEOUT, try_lock
 
 START = '# ACME Email start (changed by ACME Email; edit outside these lines)'
 END = '# ACME Email end'
@@ -57,6 +60,7 @@ class HostsFile:
     def __init__(self, path=None):
         self.path = path or default_path()
         self.backup_path = self.path + '.acme-email.bak'
+        self.lock_path = self.path + '.acme-email.lock'
         self._lock = threading.Lock()
 
     def writable(self):
@@ -70,7 +74,10 @@ class HostsFile:
         return os.path.isfile(self.path) and os.access(self.path, os.W_OK)
 
     def _read(self):
-        """The file as bytes, and split into lines before, inside and after the block."""
+        """The file as bytes, and split into lines before, inside and after the block.
+
+        The lines inside are None when there is no block yet.
+        """
         try:
             with open(self.path, 'rb') as f:
                 raw = f.read()
@@ -86,7 +93,7 @@ class HostsFile:
         starts = [i for i, mark in enumerate(marks) if mark == START]
         ends = [i for i, mark in enumerate(marks) if mark == END]
         if not starts and not ends:
-            return raw, lines, [], []
+            return raw, lines, None, []
         if len(starts) != 1 or len(ends) != 1 or starts[0] > ends[0]:
             raise HostsError('The ACME Email lines in %s are damaged, so it was not changed. Delete '
                              'everything from "# ACME Email start" to "# ACME Email end".' % self.path)
@@ -98,7 +105,7 @@ class HostsFile:
 
     @staticmethod
     def _names(block):
-        return list(dict.fromkeys(name for _, names in _entries(block) for name in names))
+        return list(dict.fromkeys(name for _, names in _entries(block or ()) for name in names))
 
     @staticmethod
     def _outside(lines, names):
@@ -144,33 +151,50 @@ class HostsFile:
     @contextlib.contextmanager
     def _changing(self):
         """Yield (lines before, lines after, names); the changed names are then written."""
-        with self._lock:
+        with self._exclusive():
             raw, before, block, after = self._read()
             names = self._names(block)
             previous = list(names)
             yield before, after, names
             if names != previous:
-                self._write(raw, self._build(before, names, after, raw))
+                self._write(raw, self._build(before, names, after, raw, first=block is None))
+
+    @contextlib.contextmanager
+    def _exclusive(self):
+        """Keep other threads and other copies of this program from changing the file."""
+        with self._lock:
+            try:
+                f = open(self.lock_path, 'a+b')
+            except OSError as e:
+                raise HostsError('%s could not be changed: %s' % (self.path, e))
+            with f:
+                deadline = time.monotonic() + LOCK_TIMEOUT
+                while not try_lock(f):
+                    if time.monotonic() >= deadline:
+                        raise HostsError('Another copy of ACME Email is changing %s. Try again when '
+                                         'it has finished.' % self.path)
+                    time.sleep(0.05)
+                yield  # closing the file releases the lock
 
     @staticmethod
-    def _build(before, names, after, raw):
+    def _build(before, names, after, raw, first):
         # Lines keep their own "\r"; new ones follow the rest of the file.
         if raw:
             ending = '\r' if b'\r\n' in raw else ''
         else:
             ending = '\r' if os.name == 'nt' else ''
         before = list(before)
+        if first and before:
+            if before[-1] == '':
+                before.pop()  # what follows the last line break, not a line
+            else:
+                before[-1] += ending  # the last line had no line break
         block = []
         if names:
-            if before and before[-1] == '':
-                before.pop()
-            elif before and not after:
-                before[-1] += ending  # the last line had no line break
             block = [START + ending]
             block += ['%s %s%s' % (address, name, ending) for name in names for address in ADDRESSES]
             block += [END + ending]
-            after = after or ['']
-        return '\n'.join(before + block + after).encode('latin-1')
+        return '\n'.join(before + block + (after or [''])).encode('latin-1')
 
     def _write(self, old, new):
         # Written in place: replacing the file would lose its permissions.

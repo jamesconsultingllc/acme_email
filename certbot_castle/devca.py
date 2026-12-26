@@ -90,7 +90,7 @@ def _write(path, data, mode=0o600):
         raise
 
 
-def _try_lock(f):
+def try_lock(f):
     """Lock an open file without waiting. The system releases it if the process dies."""
     try:
         if os.name == 'nt':
@@ -181,21 +181,32 @@ class DevCA:
         self.root_key_path = os.path.join(self.dir, 'rootCA-key.pem')
         self.certs_dir = os.path.join(self.dir, 'certs')
         self.lock_path = os.path.join(self.dir, '.lock')
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._held = False
 
     @contextlib.contextmanager
-    def _exclusive(self):
-        """Keep other threads, and other processes such as devcert.py, from changing the CA."""
+    def exclusive(self):
+        """Keep other threads, and other processes such as devcert.py, from changing the CA.
+
+        May be held around several calls that also take it.
+        """
         with self._lock:
+            if self._held:
+                yield
+                return
             os.makedirs(self.dir, mode=0o700, exist_ok=True)
             with open(self.lock_path, 'a+b') as f:
                 deadline = time.monotonic() + LOCK_TIMEOUT
-                while not _try_lock(f):
+                while not try_lock(f):
                     if time.monotonic() >= deadline:
                         raise DevCAError('Another program is using the development CA in %s. '
                                          'Try again when it has finished.' % self.dir)
                     time.sleep(0.05)
-                yield  # closing the file releases the lock
+                self._held = True
+                try:
+                    yield  # closing the file releases the lock
+                finally:
+                    self._held = False
 
     # -- root ----------------------------------------------------------
     def exists(self):
@@ -208,11 +219,11 @@ class DevCA:
         return x509.load_pem_x509_certificate(_read(self.root_path))
 
     def ensure_root(self):
-        with self._exclusive():
+        with self.exclusive():
             return self._ensure_root()
 
     def _ensure_root(self):
-        """Call inside _exclusive()."""
+        """Call inside exclusive()."""
         has_cert, has_key = self.exists(), os.path.isfile(self.root_key_path)
         if has_cert != has_key:
             # Silently replacing half a CA would orphan the trusted root.
@@ -286,7 +297,7 @@ class DevCA:
         names = parse_names(names)
         if not 1 <= days <= MAX_DAYS:
             raise DevCAError('The lifetime must be between 1 and %d days.' % MAX_DAYS)
-        with self._exclusive():
+        with self.exclusive():
             root = self._ensure_root()
             root_key = serialization.load_pem_private_key(_read(self.root_key_path), password=None)
             now = _now()
@@ -371,7 +382,7 @@ class DevCA:
         path = self._path(cert_id)
         if not os.path.isdir(path):
             raise DevCAError('No such certificate.')
-        with self._exclusive():
+        with self.exclusive():
             if not os.path.isdir(path):  # deleted while waiting
                 raise DevCAError('No such certificate.')
             shutil.rmtree(path)
@@ -433,11 +444,11 @@ class DevCA:
         ask on, and a message for each browser database that was not changed.
         """
         # One change at a time, or the system and the browsers could end up different.
-        with self._exclusive():
+        with self.exclusive():
             return self._set_trust(trusted, interactive)
 
     def _set_trust(self, trusted, interactive):
-        """Call inside _exclusive()."""
+        """Call inside exclusive()."""
         if trusted:
             self._ensure_root()
         commands = self.trust_commands(remove=not trusted)

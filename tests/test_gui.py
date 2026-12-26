@@ -27,6 +27,8 @@ WORKER = [sys.executable, '-c',
           'import sys; sys.path[:0] = [%r, %r]; import cli; assert cli.__file__.startswith(%r); '
           'from certbot_castle.gui import worker; worker.main(cli)' % (FAKE_CLI, ROOT, FAKE_CLI)]
 
+from certbot_castle import devca  # noqa: E402
+from certbot_castle.devca import DevCA  # noqa: E402
 from certbot_castle.gui import certs, folders, instance, jobs  # noqa: E402
 from certbot_castle.gui.jobs import JobError, build_job  # noqa: E402
 from certbot_castle.gui.server import COOKIE, App  # noqa: E402
@@ -719,6 +721,21 @@ class GuiTest(unittest.TestCase):
         self.assertEqual(read(), original)
         post('hosts', 400, id='../x', add=True)
         post('hosts', 400, id=plain['id'], add='yes')
+        # Lines the user wrote are shown as theirs, not offered for removal.
+        with open(self.app.hosts.path, 'ab') as f:
+            f.write(b'127.0.0.1 a.test\r\n')
+        entry = json.loads(self.call('GET', '/api/dev')[1])['certificates'][0]
+        self.assertEqual((entry['hosts'], entry['hosts_managed']), (True, False))
+        # The hosts file and the certificates change together, also for other programs.
+        other, held = DevCA(self.app.devca.dir), []
+
+        def remove(names):
+            with mock.patch.object(devca, 'LOCK_TIMEOUT', 0.1), self.assertRaises(devca.DevCAError):
+                other.issue(['late.test'])
+            held.append(names)
+        with mock.patch.object(self.app.hosts, 'remove', remove):
+            post('delete', 200, id=post('create', 201, names=['late.test'])['id'])
+        self.assertEqual(held, [['late.test']])
         # The certificate is kept, and the problem shown, when only the hosts file fails.
         with mock.patch.object(self.app.hosts, '_overwrite', side_effect=PermissionError('denied')):
             made = post('create', 201, names=['d.test'], hosts=True)

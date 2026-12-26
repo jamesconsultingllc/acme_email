@@ -338,7 +338,7 @@
         showError($('dev-error'), 'Enter the passphrase for the new .pfx, then create the certificate again.');
         devForm.elements.passphrase.focus();
       } }));
-      if (hosts.writable && cert.hosts !== null) {
+      if (hosts.writable && (cert.hosts === false || cert.hosts_managed)) {
         actions.appendChild(h('button', { type: 'button', class: 'btn',
           text: cert.hosts ? 'Remove from hosts file' : 'Point to this computer', onclick: function () {
             devAction('hosts', { id: cert.id, add: !cert.hosts }, $('dev-page-error'));
@@ -356,7 +356,8 @@
     fact(facts, 'Private key', cert.key_path, true);
     fact(facts, 'PFX', cert.pfx_path, true);
     fact(facts, 'SHA-256 fingerprint', cert.fingerprint, true);
-    if (cert.hosts) card.appendChild(h('p', { class: 'hint', text: 'These names point to this computer in your hosts file.' }));
+    if (cert.hosts) card.appendChild(h('p', { class: 'hint', text: 'These names point to this computer in your hosts file.' +
+        (cert.hosts_managed ? '' : ' ACME Email did not add those lines, so only you can remove them, by editing the file.') }));
     card.appendChild(h('details', {}, h('summary', { text: 'File locations' }), facts));
     return card;
   }

@@ -193,23 +193,31 @@ class App:
         for entry in entries:
             try:
                 entry['hosts'] = self.hosts.state(entry['names'])
+                entry['hosts_managed'] = not set(self.hosts.names()).isdisjoint(entry['names'])
             except HostsError as e:
-                entry['hosts'] = None
+                entry['hosts'], entry['hosts_managed'] = None, False
                 hosts['error'] = str(e)
         return dict(ca=self.devca.state(), certificates=entries, hosts=hosts)
 
     def create_development(self, names, passphrase, use_hosts):
-        if use_hosts:
-            self.hosts.check(parse_names(names))  # before anything is created
-        cert = self.devca.issue(names, passphrase=passphrase)
-        return dict(cert, problems=self._hosts_problems(self.hosts.add, cert['names'], use_hosts))
+        # Held until the hosts file is changed too, so that it matches the certificates.
+        with self.devca.exclusive():
+            if use_hosts:
+                self.hosts.check(parse_names(names))  # before anything is created
+            cert = self.devca.issue(names, passphrase=passphrase)
+            return dict(cert, problems=self._hosts_problems(self.hosts.add, cert['names'], use_hosts))
 
     def delete_development(self, cert_id):
-        names = self.devca.get(cert_id)['names']
-        self.devca.delete(cert_id)
-        return dict(problems=self._hosts_problems(self.hosts.remove, self._only_in(cert_id, names)))
+        with self.devca.exclusive():
+            names = self.devca.get(cert_id)['names']
+            self.devca.delete(cert_id)
+            return dict(problems=self._hosts_problems(self.hosts.remove, self._only_in(cert_id, names)))
 
     def set_hosts(self, cert_id, wanted):
+        with self.devca.exclusive():
+            return self._set_hosts(cert_id, wanted)
+
+    def _set_hosts(self, cert_id, wanted):
         cert = self.devca.get(cert_id)
         if cert['status'] == 'unreadable':
             raise DevCAError('This certificate cannot be read.')

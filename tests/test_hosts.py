@@ -2,10 +2,13 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from certbot_castle import hosts  # noqa: E402
 from certbot_castle.hosts import END, START, HostsError, HostsFile, usable_names  # noqa: E402
 
 
@@ -54,6 +57,32 @@ class HostsTest(unittest.TestCase):
             END, '2.2.2.2 two', '']))
         self.hosts.remove(['a.test', 'b.test'])
         self.assertEqual(self.read(), b'1.1.1.1 one\n2.2.2.2 two\n')
+
+    def test_blank_lines_before_the_block_are_kept(self):
+        for original in (b'# mine\n\n', b'# mine\r\n\r\n\r\n', b'\n'):
+            with self.subTest(original=original):
+                self.write(original)
+                for name in ('a.test', 'b.test', 'c.test'):
+                    self.hosts.add([name])
+                    self.assertTrue(self.read().startswith(original + START.encode()))
+                self.hosts.remove(['b.test'])
+                self.assertTrue(self.read().startswith(original + START.encode()))
+                self.hosts.remove(['a.test', 'c.test'])
+                self.assertEqual(self.read(), original)
+
+    def test_two_copies_do_not_lose_changes(self):
+        self.write(b'')
+        copies = [HostsFile(self.hosts.path) for _ in range(4)]  # as separate processes would
+        threads = [threading.Thread(target=lambda c=c, i=i: [c.add(['n%d-%d.test' % (i, n)]) for n in range(10)])
+                   for i, c in enumerate(copies)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(len(self.hosts.names()), 40)
+        with copies[0]._exclusive(), mock.patch.object(hosts, 'LOCK_TIMEOUT', 0.1):
+            with self.assertRaisesRegex(HostsError, 'Another copy'):
+                self.hosts.add(['late.test'])
 
     def test_own_lines_of_the_user(self):
         self.write(b'127.0.0.1 Mine.test # note\n10.0.0.5 there.test\n#127.0.0.1 off.test\n')
