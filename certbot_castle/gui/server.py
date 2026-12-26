@@ -21,6 +21,7 @@ import hmac
 import json
 import os
 import platform
+import re
 import secrets
 import shlex
 import sys
@@ -380,7 +381,7 @@ def _make_handler(app):
                 if not job:
                     return self._error(404, 'No such job.')
                 since = parse_qs(url.query).get('since', ['0'])[0]
-                return self._json(job.snapshot(int(since) if since.isdigit() else 0))
+                return self._json(job.snapshot(int(since) if re.fullmatch('[0-9]{1,9}', since) else 0))
             return self._error(404, 'Not found.')
 
         def _send_file(self, data, filename, content_type):
@@ -423,7 +424,8 @@ def _make_handler(app):
             try:
                 payload = self._parse(raw)
                 if len(parts) == 3 and parts[:2] == ['api', 'dev']:
-                    return self._dev_action(parts[2], payload)
+                    with app.jobs.tracked():
+                        return self._dev_action(parts[2], payload)
                 if parts == ['api', 'link'] and launcher:
                     return self._json(dict(url=app.new_link()))
                 if parts == ['api', 'download']:

@@ -240,31 +240,34 @@ def request_cert(args, config):
         if config.dry_run and getattr(csr, 'file', None):
             util.safely_remove(csr.file)
 
-def try_open_p12(file,passphrase=None):
+def try_open_p12(file, folder, passphrase=None):
+    """Write the key and certificate of a PKCS12 file to folder, for certbot to read."""
     with open(file,'rb') as p12:
         (private_key, certificate, _) = pkcs12.load_key_and_certificates(p12.read(),passphrase)
-        temp_cert = tempfile.NamedTemporaryFile(delete=False)
-        temp_cert.write(certificate.public_bytes(Encoding.PEM))
-        temp_cert.close()
-        temp_pkey = tempfile.NamedTemporaryFile(delete=False)
-        temp_pkey.write(private_key.private_bytes(encoding=Encoding.PEM,format=serialization.PrivateFormat.PKCS8,encryption_algorithm=serialization.NoEncryption()))
-        temp_pkey.close()
-        return temp_pkey.name,temp_cert.name
-    return None,None
+    cert_path = os.path.join(folder, 'cert.pem')
+    with open(cert_path, 'wb') as f:
+        f.write(certificate.public_bytes(Encoding.PEM))
+    key_path = os.path.join(folder, 'key.pem')
+    with open(key_path, 'wb') as f:
+        f.write(private_key.private_bytes(encoding=Encoding.PEM,format=serialization.PrivateFormat.PKCS8,encryption_algorithm=serialization.NoEncryption()))
+    return key_path,cert_path
 
 def revoke_cert(args, config):
+    # Only this user can open the folder. The interface chooses it, so that it can
+    # remove the unencrypted key even when this process is killed.
+    with tempfile.TemporaryDirectory(dir=getattr(args, 'private_dir', None)) as folder:
+        _revoke_cert(args, folder)
+
+def _revoke_cert(args, folder):
     cli_args = prepare_cli_args(args)
     if (args.reason):
         cli_args.extend(['--reason',args.reason])
     cli_args.extend(['--no-delete-after-revoke'])
-    key_path,cert_path = None,None
+    key_path,cert_path = args.key_path,args.cert_path
     try:
-        key_path,cert_path = try_open_p12(args.cert_path)
-        cli_args.extend(['--cert-path',cert_path])
-        cli_args.extend(['--key-path',key_path])
+        key_path,cert_path = try_open_p12(args.cert_path, folder)
     except ValueError as e:
         if ('Invalid password' in str(e)):
-            passphrase = None
             if (args.passphrase):
                 passphrase = args.passphrase.encode('utf-8')
             else:
@@ -272,24 +275,14 @@ def revoke_cert(args, config):
                 display_util.notification(text,pause=False)
                 pf = getpass.getpass('Enter passphrase: ')
                 passphrase = pf.encode('utf-8')
-            try:
-                key_path,cert_path = try_open_p12(args.cert_path,passphrase=passphrase)
-                cli_args.extend(['--cert-path',cert_path])
-                cli_args.extend(['--key-path',key_path])
-            except ValueError as e:
-                if ('Invalid password' in str(e)):
-                    raise e
-        elif ('Could not deserialize'): #pem
-            if (args.cert_path):
-                cli_args.extend(['--cert-path',args.cert_path])
-            if (args.key_path):
-                cli_args.extend(['--key-path',args.key_path])
+            key_path,cert_path = try_open_p12(args.cert_path, folder, passphrase=passphrase)
+        # Otherwise it is not a PKCS12 file, so it is passed on as PEM.
+    if (cert_path):
+        cli_args.extend(['--cert-path',cert_path])
+    if (key_path):
+        cli_args.extend(['--key-path',key_path])
     config,plugins = prepare_config(cli_args)
     certbot_main.revoke(config,plugins)
-    if (key_path):
-        os.unlink(key_path)
-    if (cert_path):
-        os.unlink(cert_path)
 
 def _serial(cert_path):
     with open(cert_path, 'rb') as f:
@@ -319,6 +312,10 @@ def renew_certs(args, config):
             parse_failures += 1
             display_util.notification(f"Failed to read {renewal_file}", pause=False)
             continue
+        if not args.server and not args.test and lineage.server:
+            # certbot keeps the server from the command line, but prepare_cli_args always
+            # passes one. Renew where the certificate came from, such as the staging server.
+            lineage_config.server = lineage.server
         if not only_cert_name and _serial(lineage.cert_path) in revoked:
             display_util.notification(f"Skipping {lineage.lineagename}: it was revoked.", pause=False)
             continue

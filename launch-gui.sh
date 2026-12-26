@@ -27,13 +27,19 @@ else
   mac=
   support="${XDG_DATA_HOME:-$HOME/.local/share}/acme-email"
 fi
-mkdir -p "$support"
-support="$(cd "$support" && pwd -P)"
-venv="$support/venv"
-stamp="$venv/acme-email-install.txt"
-setting="$support/storage-dir"
-running="$support/running-url"
-install_log="$support/install.log"
+support_path="$support"
+# Beside the settings folder, not in it, so that uninstalling never deletes a lock
+# another launcher is waiting for.
+lock_file="$support.lock"
+set_paths() {
+  support="$(cd "$support_path" 2>/dev/null && pwd -P)" || support="$support_path"
+  venv="$support/venv"
+  stamp="$venv/acme-email-install.txt"
+  setting="$support/storage-dir"
+  running="$support/running-url"
+  install_log="$support/install.log"
+}
+set_paths
 mac_app="$HOME/Applications/ACME Email S-MIME.app"
 url_re='^http://127\.0\.0\.1:([0-9]+)/signin/[A-Za-z0-9_-]+$'
 
@@ -193,7 +199,8 @@ try_lock_fd() {
 # lock belongs to descriptor 9, so it ends with this launcher even if it crashes;
 # long-running children are started with 9>&- so they do not keep it.
 take_lock() {
-  exec 9>>"$support/launcher.lock"
+  mkdir -p "$(dirname "$lock_file")"
+  exec 9>>"$lock_file"
   for _ in $(seq 600); do
     if try_lock_fd 9; then return 0; fi
     sleep 0.2
@@ -242,6 +249,9 @@ remove_mac_app() {
 
 uninstall() {
   local folder='' kept code=0 entry real_folder key
+  # Deleting through the link would delete another folder and all it holds.
+  [ ! -L "$support_path" ] ||
+    fail "$support_path is a link to another folder. Nothing was removed; delete the link yourself."
   [ ! -f "$setting" ] || folder="$(cat "$setting")"
   kept="Your certificates and private keys${folder:+ in $folder} are kept, and so is the program folder $repo."
   if [ -n "$mac" ]; then
@@ -262,7 +272,7 @@ uninstall() {
   case "$real_folder/" in
     "$support/"*) fail "Your certificate folder $folder is inside $support, so nothing was removed. Move your certificates under Certificate folder in ACME Email first." ;;
   esac
-  key="$(find "$support" -path "$venv" -prune -o -type f \( -name 'privkey*.pem' -o -name '*.pfx' \
+  key="$([ ! -d "$support" ] || find "$support" -path "$venv" -prune -o -type f \( -name '*key*.pem' -o -name '*.pfx' \
     -o -name '*.p12' -o -name '*.key' \) -print 2>/dev/null | head -n 1 || true)"
   [ -z "$key" ] || fail "$support holds private keys, such as $key, so nothing was removed. Move them out first."
   if [ -x "$venv/bin/python" ]; then
@@ -393,6 +403,8 @@ if [ "$remove" = 1 ]; then
   uninstall
   exit 0
 fi
+mkdir -p "$support_path"
+set_paths
 
 if [ -n "$mac" ]; then
   install_mac_app || tell 'Could not add ACME Email to your Applications folder.'

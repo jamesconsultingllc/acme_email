@@ -335,7 +335,7 @@ function Assert-SafeToRemove {
     $tree = @(Get-Tree $top)
     $keys = @($tree | Where-Object {
         -not $_.FullName.StartsWith($venvPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and
-        $_.Name -match '^(privkey.*\.pem|.*\.(pfx|p12|key))$' })
+        $_.Name -match '^(.*key.*\.pem|.*\.(pfx|p12|key))$' })
     if ($keys.Count) {
         Stop-Launcher "$AppData holds private keys, such as $($keys[0].FullName), so nothing was removed. Move them out first."
     }

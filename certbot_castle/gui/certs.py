@@ -79,7 +79,8 @@ def _common_name(name):
 def latest_pfx(config_dir, name):
     """Newest PKCS12 container the installer wrote for a lineage, or None."""
     files = glob.glob(os.path.join(glob.escape(os.path.join(config_dir, 'live', name)), '*.pfx'))
-    return max(files, key=os.path.getmtime) if files else None
+    # isfile is false for a link to a missing file, which would have no date either.
+    return max(filter(os.path.isfile, files), key=os.path.getmtime, default=None)
 
 
 def revoked_serials(config_dir):

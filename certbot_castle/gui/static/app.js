@@ -44,7 +44,11 @@
     }
     return fetch(path, options).then(function (response) {
       return response.json().catch(function () { return {}; }).then(function (data) {
-        if (!response.ok) throw new Error(data.error || 'The interface server refused the request.');
+        if (!response.ok) {
+          var error = new Error(data.error || 'The interface server refused the request.');
+          error.status = response.status;
+          throw error;
+        }
         return data;
       });
     }, function () {
@@ -149,7 +153,7 @@
       '/api/certificates/' + encodeURIComponent(cert.name) + '/cer', cert.name + '.cer'));
     if (cert.status !== 'revoked') {
       actions.appendChild(h('button', { type: 'button', class: 'btn', text: 'Renew now',
-        onclick: function () { startJob({ command: 'renew', cert_name: cert.name, force: true }); } }));
+        onclick: function () { startJob({ command: 'renew', cert_name: cert.name, fingerprint: cert.fingerprint, force: true }); } }));
       actions.appendChild(h('button', { type: 'button', class: 'btn danger', text: 'Revoke',
         onclick: function () { openRevoke(cert); } }));
     }
@@ -251,6 +255,7 @@
     var payload = { command: 'revoke', reason: revokeForm.elements.reason.value };
     if (revoking) {
       payload.cert_name = revoking.name;
+      payload.fingerprint = revoking.fingerprint;
     } else {
       ['cert_path', 'key_path', 'passphrase'].forEach(function (name) {
         payload[name] = revokeForm.elements[name].value;
@@ -439,13 +444,14 @@
   }
 
   function copyText(text, button) {
-    var done = function () {
-      button.textContent = 'Copied';
-      setTimeout(function () { button.textContent = 'Copy response'; }, 2000);
+    var done = function (copied) {
+      button.textContent = copied ? 'Copied' : 'Not copied. Select the text above and copy it yourself';
+      setTimeout(function () { button.textContent = 'Copy response'; }, copied ? 2000 : 8000);
     };
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(done, function () { fallbackCopy(text); done(); });
-    } else { fallbackCopy(text); done(); }
+      navigator.clipboard.writeText(text).then(function () { done(true); },
+        function () { done(fallbackCopy(text)); });
+    } else { done(fallbackCopy(text)); }
   }
 
   function fallbackCopy(text) {
@@ -453,8 +459,10 @@
     area.value = text;
     document.body.appendChild(area);
     area.select();
-    try { document.execCommand('copy'); } catch (e) { /* the text stays selectable */ }
+    var copied = false;
+    try { copied = document.execCommand('copy'); } catch (e) { /* reported by the caller */ }
     area.remove();
+    return copied;
   }
 
   function renderEvent(event, data) {
@@ -564,12 +572,13 @@
   }
 
   $('stop-app').addEventListener('click', function () {
-    if (job && job.status === 'running' &&
-        !window.confirm('"' + $('job-title').textContent + '" is still running. Stopping cancels it. Stop anyway?')) {
-      return;
-    }
     showError($('stop-error'), '');
-    request('POST', '/api/stop').then(showStopped, function (error) {
+    // The server knows about jobs that another tab started.
+    request('POST', '/api/stop', { idle_only: true }).catch(function (error) {
+      if (error.status !== 409) throw error;
+      if (!window.confirm(error.message + '\n\nStop anyway? This cancels a running request, renewal or revocation.')) return null;
+      return request('POST', '/api/stop');
+    }).then(function (result) { if (result) showStopped(); }, function (error) {
       showError($('stop-error'), error.offline
         ? 'ACME Email did not answer, so it may already have stopped. If its icon is still in the notification area, use Stop there.'
         : 'ACME Email did not stop: ' + error.message);

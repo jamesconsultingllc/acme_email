@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.parse
@@ -458,7 +459,8 @@ class GuiTest(unittest.TestCase):
         build_job(ok, self.dir)
         for change in (dict(emails=[]), dict(emails=['*@example.com']), dict(agree_tos=False),
                        dict(passphrase=''), dict(method='imap'), dict(method='nope'),
-                       dict(usage=['keyAgreement'])):
+                       dict(usage=['keyAgreement']), dict(usage=[{}]), dict(usage=[[]]),
+                       dict(usage='x'), dict(emails='me@example.com'), dict(emails=[1])):
             with self.assertRaises(JobError):
                 build_job(dict(ok, **change), self.dir)
         _, args, _, _ = build_job(dict(ok, passphrase='', no_passphrase=True, method='imap',
@@ -470,8 +472,10 @@ class GuiTest(unittest.TestCase):
         self.assertEqual(args['smtp_method'], 'STARTTLS')
         imap = dict(ok, method='imap', login='u', password='p', host='h', smtp_host='s')
         self.assertEqual(build_job(dict(imap, smtp_method='plain'), self.dir)[1]['smtp_method'], 'plain')
-        with self.assertRaises(JobError):
-            build_job(dict(imap, smtp_method='none'), self.dir)
+        for change in (dict(smtp_method='none'), dict(port='\u00b2'), dict(smtp_port='\u0665'),
+                       dict(port='0'), dict(port='65536'), dict(port='9' * 5000)):
+            with self.assertRaises(JobError):
+                build_job(dict(imap, **change), self.dir)
         response, data = self.call('POST', '/api/jobs', dict(command='cert', emails=['bad']))
         self.assertEqual(response.status, 400)
         self.assertIn('not a valid email', json.loads(data)['error'])
@@ -500,6 +504,100 @@ class GuiTest(unittest.TestCase):
         self.assertEqual([e['text'] for e in snap['events'] if e['type'] == 'notify'],
                          ['Challenge sent to me@example.com'])
         self.assertFalse(any('"x"' in json.dumps(e) for e in snap['events']))
+
+    def test_cancelled_job_leaves_no_private_files(self):
+        make_lineage(self.dir, 'me_example.com', 'me@example.com')
+        cert = certs.find_certificate(self.dir, 'me_example.com')
+        body = dict(command='revoke', cert_path=cert['cert_path'], reason='keycompromise')
+        for stop in (False, True):
+            job_id = json.loads(self.call('POST', '/api/jobs', body)[1])['id']
+            snap = self.wait(job_id, lambda s: s['pending_prompt'])
+            folder = snap['events'][-1]['text']
+            self.assertTrue(os.path.isfile(os.path.join(folder, 'key.pem')))
+            if stop:
+                self.app.jobs.shutdown()
+            else:
+                self.call('POST', '/api/jobs/%s/cancel' % job_id, {})
+                self.wait(job_id, lambda s: s['status'] != 'running')
+            self.assertFalse(os.path.exists(folder))
+
+    def test_stop_waits_for_development_changes(self):
+        entered, leave = threading.Event(), threading.Event()
+
+        def issue(*_, **__):
+            entered.set()
+            leave.wait(10)
+            return dict(id='x')
+        with mock.patch.object(self.app.devca, 'issue', issue):
+            create = threading.Thread(target=self.call, args=(
+                'POST', '/api/dev/create', dict(names=['x.test'])))
+            create.start()
+            self.assertTrue(entered.wait(10))
+            self.assertEqual(self.call('POST', '/api/stop', dict(idle_only=True))[0].status, 409)
+            stop = threading.Thread(target=self.app.jobs.shutdown)
+            stop.start()
+            stop.join(0.3)
+            self.assertTrue(stop.is_alive())
+            response, data = self.call('POST', '/api/dev/create', dict(names=['y.test']))
+            self.assertEqual(response.status, 400)
+            self.assertIn('stopping', json.loads(data)['error'])
+            leave.set()
+            stop.join(10)
+            create.join(10)
+            self.assertFalse(stop.is_alive())
+
+    def test_dangling_pfx_link_is_ignored(self):
+        make_lineage(self.dir, 'me_example.com', 'me@example.com')
+        live = os.path.join(self.dir, 'live', 'me_example.com')
+        try:
+            os.symlink(os.path.join(live, 'missing'), os.path.join(live, 'zzzz_cert.pfx'))
+        except OSError:
+            self.skipTest('links need special rights here')
+        self.assertTrue(certs.latest_pfx(self.dir, 'me_example.com').endswith('0000_cert.pfx'))
+        os.remove(os.path.join(live, '0000_cert.pfx'))
+        self.assertFalse(certs.list_certificates(self.dir)[0]['has_pfx'])
+
+    def test_copy_waits_for_other_programs(self):
+        make_lineage(self.dir, 'me_example.com', 'me@example.com')
+        elsewhere = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, elsewhere, True)
+        new = os.path.join(os.path.realpath(elsewhere), 'certs')
+        code = ('import sys; from certbot._internal import lock; held = lock.lock_dir(sys.argv[1]); '
+                'print("ready", flush=True); sys.stdin.read()')
+        other = subprocess.Popen([sys.executable, '-W', 'ignore', '-c', code, self.dir],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            other.stdout.readline()
+            response, data = self.call('POST', '/api/folder', dict(path=new, copy=True))
+            self.assertEqual(response.status, 400)
+            self.assertIn('Another program', json.loads(data)['error'])
+            self.assertFalse(os.path.exists(new))
+        finally:
+            other.communicate()
+        self.assertEqual(self.call('POST', '/api/folder', dict(path=new, copy=True))[0].status, 200)
+
+    def test_copy_refuses_junctions(self):
+        make_lineage(self.dir, 'me_example.com', 'me@example.com')
+        junction = os.path.join(self.dir, 'archive', 'me_example.com', 'elsewhere')
+        os.makedirs(junction)
+        real = os.lstat
+
+        def lstat(path, **kwargs):
+            if path == junction:
+                return mock.Mock(st_reparse_tag=0xA0000003, st_mode=real(path).st_mode)
+            return real(path, **kwargs)
+        with mock.patch.object(folders.os, 'lstat', lstat):
+            with self.assertRaisesRegex(JobError, 'junction'):
+                folders._refuse_junctions(self.dir, ['live', 'archive'])
+        folders._refuse_junctions(self.dir, ['live', 'archive'])
+
+    def test_window_failure_falls_back_to_the_browser(self):
+        import gui
+        webview = mock.Mock(settings={})
+        webview.start.side_effect = RuntimeError('You must have either QT or GTK')
+        with mock.patch.dict(sys.modules, webview=webview), mock.patch('builtins.print') as output:
+            self.assertFalse(gui.open_window(self.app))
+        self.assertIn('QT or GTK', output.call_args[0][0])
 
     def test_long_jobs_keep_their_questions(self):
         job = jobs.Job('cert', 'x')
@@ -553,7 +651,14 @@ class GuiTest(unittest.TestCase):
 
     def test_revoke_marks_certificate(self):
         make_lineage(self.dir, 'me_example.com', 'me@example.com')
-        body = dict(command='revoke', cert_name='me_example.com', reason='superseded')
+        shown = certs.find_certificate(self.dir, 'me_example.com')['fingerprint']
+        for command in ('revoke', 'renew'):  # a page that showed another certificate
+            for other in (None, '00' * 32):
+                response, data = self.call('POST', '/api/jobs', dict(
+                    command=command, cert_name='me_example.com', fingerprint=other))
+                self.assertEqual(response.status, 400)
+                self.assertIn('has changed', json.loads(data)['error'])
+        body = dict(command='revoke', cert_name='me_example.com', reason='superseded', fingerprint=shown)
         job_id = json.loads(self.call('POST', '/api/jobs', body)[1])['id']
         snap = self.wait(job_id, lambda s: s['status'] != 'running')
         self.assertEqual(snap['status'], 'succeeded')

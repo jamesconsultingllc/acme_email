@@ -1,10 +1,13 @@
 """Turns requests from the interface into worker processes and tracks them."""
 
+import contextlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -40,9 +43,26 @@ def _port(payload, key, label):
     value = _text(payload, key)
     if value is None:
         return None
-    if not value.isdigit() or not 0 < int(value) < 65536:
+    if not re.fullmatch('[0-9]{1,5}', value) or not 0 < int(value) < 65536:
         raise JobError('%s must be a number between 1 and 65535.' % label)
     return value
+
+
+def _strings(payload, key, label):
+    value = payload.get(key) or []
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise JobError('%s must be a list.' % label)
+    return value
+
+
+def _check_shown(payload, cert):
+    """Refuse to act on another certificate than the one the page showed.
+
+    Names repeat between folders, and another tab may have switched folders.
+    """
+    if not cert.get('fingerprint') or payload.get('fingerprint') != cert['fingerprint']:
+        raise JobError('This certificate has changed since the page showed it. Reload the page, '
+                       'check it and try again.')
 
 
 def build_job(payload, config_dir):
@@ -53,7 +73,7 @@ def build_job(payload, config_dir):
     on_success = None
 
     if command == 'cert':
-        emails = [str(e).strip() for e in (payload.get('emails') or []) if str(e).strip()]
+        emails = [e.strip() for e in _strings(payload, 'emails', 'Email addresses') if e.strip()]
         if not emails:
             raise JobError('Enter at least one email address to certify.')
         for email in emails:
@@ -68,7 +88,7 @@ def build_job(payload, config_dir):
         if contact and not EMAIL_RE.match(contact):
             raise JobError('The contact address is not a valid email address.')
         args['contact'] = contact
-        usage = list(dict.fromkeys(payload.get('usage') or []))
+        usage = list(dict.fromkeys(_strings(payload, 'usage', 'Certificate usage')))
         if any(u not in USAGES for u in usage):
             raise JobError('Unknown certificate usage.')
         args['usage'] = usage or None
@@ -129,6 +149,7 @@ def build_job(payload, config_dir):
             if cert['status'] == 'revoked':
                 raise JobError('%s was revoked, so it cannot be renewed. Request a new '
                                'certificate instead.' % ', '.join(cert['emails']))
+            _check_shown(payload, cert)
             args['cert_name'] = name
             title = 'Renew %s' % name
         else:
@@ -144,6 +165,7 @@ def build_job(payload, config_dir):
             cert = certs.find_certificate(config_dir, name)
             if not cert or not cert.get('serial'):
                 raise JobError('No readable certificate named %s.' % name)
+            _check_shown(payload, cert)
             args.update(cert_path=cert['cert_path'], key_path=cert['key_path'])
             if cert.get('server'):
                 args['server'] = cert['server']
@@ -176,6 +198,7 @@ class Job:
         self.started = time.time()
         self.finished = None
         self.proc = None
+        self.private_dir = None  # for the worker's temporary files; removed when it ends
         self.lock = threading.Lock()
         self._cancelled = False
 
@@ -220,8 +243,10 @@ class JobManager:
         self.worker_cmd = worker_cmd or [sys.executable, '-m', 'certbot_castle.gui.worker']
         self.jobs = {}
         self.current = None
+        self.actions = 0  # development CA changes in progress
         self.closed = False  # set once the interface stops; nothing new may start
         self.lock = threading.Lock()
+        self.actions_done = threading.Condition(self.lock)
 
     def _check_idle(self):
         """Call with self.lock held."""
@@ -235,15 +260,23 @@ class JobManager:
         with self.lock:
             self._check_idle()
             job = Job(command, title)
-            args = dict(args, **self.dirs)
+            job.private_dir = tempfile.mkdtemp(prefix='acme-email-')
+            args = dict(args, private_dir=job.private_dir, **self.dirs)
             env = dict(os.environ, PYTHONUNBUFFERED='1', PYTHONIOENCODING='utf-8')
             env.setdefault('PYTHONWARNINGS', 'ignore')
-            job.proc = subprocess.Popen(
-                self.worker_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, text=True, encoding='utf-8',
-                errors='replace', bufsize=1, env=env)
-            job.proc.stdin.write(json.dumps(dict(command=command, args=args)) + '\n')
-            job.proc.stdin.flush()
+            try:
+                job.proc = subprocess.Popen(
+                    self.worker_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True, encoding='utf-8',
+                    errors='replace', bufsize=1, env=env)
+                job.proc.stdin.write(json.dumps(dict(command=command, args=args)) + '\n')
+                job.proc.stdin.flush()
+            except OSError as e:
+                if job.proc:
+                    job.proc.kill()
+                    job.proc.wait()
+                shutil.rmtree(job.private_dir, ignore_errors=True)
+                raise JobError('The worker could not be started: %s' % e)
             self.jobs[job.id] = job
             self.current = job
             for old in sorted(self.jobs.values(), key=lambda j: j.started)[:-20]:
@@ -276,6 +309,7 @@ class JobManager:
                     job.pending_prompt = event.get('id')
             job.add(event)
         job.proc.wait()
+        shutil.rmtree(job.private_dir, ignore_errors=True)
         callback_error = None
         if done and done.get('ok') and on_success and not job._cancelled:
             try:
@@ -320,18 +354,42 @@ class JobManager:
         """Refuse new work and cancel the running job.
 
         Waits for an action running under while_idle, such as a folder change,
-        so that it is never cut short.
+        or under tracked, so that it is never cut short, and for the cancelled
+        worker, so that its temporary files are removed.
         """
         with self.lock:
             self.closed = True
             job = self.current
+            self.actions_done.wait_for(lambda: not self.actions, timeout=60)
         if job and job.status == 'running':
             self.cancel(job)
+            try:
+                job.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                job.proc.kill()
+                job.proc.wait()
+            shutil.rmtree(job.private_dir, ignore_errors=True)
+
+    @contextlib.contextmanager
+    def tracked(self):
+        """Keep the interface from stopping while the block runs; refused once it stops."""
+        with self.lock:
+            if self.closed:
+                raise JobError('ACME Email is stopping.')
+            self.actions += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.actions -= 1
+                self.actions_done.notify_all()
 
     def close_if_idle(self):
         """Refuse new work from now on, unless a job is running (then JobError)."""
         with self.lock:
             self._check_idle()
+            if self.actions:
+                raise JobError('A change to the development CA is still running. Try again in a moment.')
             self.closed = True
 
     def while_idle(self, action):

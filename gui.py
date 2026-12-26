@@ -94,7 +94,7 @@ def wait_until_stopped(app):
 
 
 def open_window(app):
-    """Show the interface in a native window. Returns False without pywebview."""
+    """Show the interface in a native window. Returns False when that is not possible."""
     try:
         import webview
     except ImportError:
@@ -105,8 +105,17 @@ def open_window(app):
         pass
     window = webview.create_window('ACME Email S/MIME', app.new_link(), width=1120, height=800,
                                    min_size=(720, 560))
-    threading.Thread(target=lambda: (app.stopping.wait(), window.destroy()), daemon=True).start()
-    webview.start()
+    shown = threading.Event()
+    threading.Thread(target=lambda: (shown.wait(), app.stopping.wait(), window.destroy()),
+                     daemon=True).start()
+    try:
+        webview.start(shown.set)
+    except Exception as e:  # pylint: disable=broad-except
+        if shown.is_set():
+            raise
+        # Installed, but without GTK, Qt or another toolkit to draw with.
+        print('No desktop window is available (%s).' % e)
+        return False
     return True
 
 
@@ -174,7 +183,8 @@ def main():
             return 0
         if not args.no_open:
             if not args.browser:
-                print('pywebview is not installed; opening the default browser instead.')
+                print('Opening the default browser instead. For a window, install pywebview and a toolkit '
+                      'it supports.')
             open_browser(app.new_link())
         print('Press Ctrl+C or use the Stop button in the page to stop.')
         if not args.log_file and sys.stdin and sys.stdin.isatty():

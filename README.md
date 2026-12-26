@@ -235,7 +235,7 @@ No other extensions are allowed in the CSR. Any CSR with extensions different fr
 
 If `--key-path` is used for the `cert` command, the new certificate will contain the same public key corresponding to the specified private key. This is useful for renewals with the same public key.
 
-`renew` skips certificates that were revoked in the graphical interface, unless you name one with `--cert-name`. It ends with an error, and a non-zero exit code, when any certificate could not be renewed.
+`renew` skips certificates that were revoked in the graphical interface, unless you name one with `--cert-name`. Each certificate is renewed on the server that issued it, unless you pass `--server` or `--test`. The command ends with an error, and a non-zero exit code, when any certificate could not be renewed.
 
 ### PKCS#12 certificate
 

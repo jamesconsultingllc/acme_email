@@ -1,14 +1,18 @@
 """Changing the folder that holds certificates, private keys and the ACME account."""
 
+import contextlib
 import glob
 import os
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import threading
 
 import configobj
+from certbot import errors
+from certbot._internal import lock
 from certbot.compat import filesystem
 
 from certbot_castle.gui.jobs import JobError
@@ -72,7 +76,37 @@ def check_new_folder(raw, current, protected):
     return path
 
 
+@contextlib.contextmanager
+def _locked(folder):
+    """Hold certbot's own lock, so cli.py and certbot cannot change the folder meanwhile."""
+    try:
+        held = lock.lock_dir(folder)
+    except errors.LockError:
+        raise JobError('Another program, such as cli.py, is using the certificates in %s. '
+                       'Try again when it has finished.' % folder)
+    except OSError as e:
+        raise JobError('Could not lock %s: %s' % (folder, e))
+    try:
+        yield
+    finally:
+        held.release()
+
+
 def prepare(old_dirs, new_dirs, copy):
+    """Create the new folder and, when asked, copy certbot's data into it.
+
+    Returns a function that removes everything this created.
+    """
+    if not copy or not os.path.isdir(old_dirs['config_dir']):
+        return _prepare(old_dirs, new_dirs, copy)
+    with _locked(old_dirs['config_dir']):
+        if not os.path.isdir(new_dirs['config_dir']):
+            return _prepare(old_dirs, new_dirs, copy)  # nothing else can know it yet
+        with _locked(new_dirs['config_dir']):
+            return _prepare(old_dirs, new_dirs, copy)
+
+
+def _prepare(old_dirs, new_dirs, copy):
     """Create the new folder and, when asked, copy certbot's data into it.
 
     The copy does not depend on the old folder: links are rebuilt to point
@@ -85,6 +119,7 @@ def prepare(old_dirs, new_dirs, copy):
         raise JobError('%s already holds certificates. Choose an empty folder, or untick copying '
                        'to use the certificates that are there.' % dst)
     entries = [name for name in DATA_ENTRIES if os.path.lexists(os.path.join(src, name))] if copy else []
+    _refuse_junctions(src, entries)
     links = _links(src, entries)
     created = []
 
@@ -149,6 +184,32 @@ def _walk_links(folder, entries):
             for item in dirs + files:
                 if os.path.islink(os.path.join(root, item)):
                     yield os.path.join(root, item)
+
+
+def _is_junction(path):
+    """A Windows folder junction, which islink() does not report."""
+    if os.path.islink(path):
+        return False
+    try:
+        tag = getattr(os.lstat(path), 'st_reparse_tag', 0)
+    except OSError:
+        return False
+    return tag == getattr(stat, 'IO_REPARSE_TAG_MOUNT_POINT', 0xA0000003)
+
+
+def _refuse_junctions(src, entries):
+    """certbot makes none, and a copy would silently take in what they point to."""
+    def check(path):
+        if _is_junction(path):
+            raise JobError('%s is a junction to another folder. Copy the folder yourself, or '
+                           'untick copying.' % path)
+    for name in entries:
+        top = os.path.join(src, name)
+        check(top)
+        if not os.path.islink(top):
+            for root, dirs, _ in os.walk(top):
+                for item in dirs:
+                    check(os.path.join(root, item))
 
 
 def _links(src, entries):

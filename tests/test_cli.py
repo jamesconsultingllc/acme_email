@@ -12,6 +12,8 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, 'tests'))
 
 from certbot import errors  # noqa: E402
+from cryptography.hazmat.primitives import serialization  # noqa: E402
+from cryptography.hazmat.primitives.serialization import pkcs12  # noqa: E402
 from certbot_castle.gui import certs, worker  # noqa: E402
 from certbot_castle.plugins import imap  # noqa: E402
 from test_gui import make_lineage  # noqa: E402
@@ -28,7 +30,8 @@ class RenewTest(unittest.TestCase):
         self.client = mock.Mock()
         self.client.obtain_certificate_from_csr.return_value = (b'cert', b'chain')
         self.unreadable = set()
-        config = mock.Mock(config_dir=self.dir, dry_run=False)
+        self.connect = mock.Mock(return_value=self.client)
+        config = argparse.Namespace(config_dir=self.dir, dry_run=False, server='https://given.invalid')
 
         def reconstitute(_, path):
             name = os.path.basename(path)[:-len('.conf')]
@@ -36,7 +39,8 @@ class RenewTest(unittest.TestCase):
                 return None
             live = os.path.join(self.dir, 'live', name)
             return mock.Mock(lineagename=name, cert_path=os.path.join(live, 'cert.pem'),
-                             key_path=os.path.join(live, 'privkey.pem'), fullchain_path=live)
+                             key_path=os.path.join(live, 'privkey.pem'), fullchain_path=live,
+                             server='https://%s.invalid/directory' % name)
         for target, name, value in (
                 (cli, 'root_cert_advise', mock.Mock()),
                 (cli, 'prepare_cli_args', mock.Mock(return_value=[])),
@@ -47,7 +51,7 @@ class RenewTest(unittest.TestCase):
                 (cli.renewal, 'reconstitute', reconstitute),
                 (cli.plug_sel, 'choose_configurator_plugins', mock.Mock(return_value=(None, None))),
                 (cli.csr_util, 'init_save_csr', mock.Mock(return_value=None)),
-                (cli.certbot_main, '_init_le_client', mock.Mock(return_value=self.client)),
+                (cli.certbot_main, '_init_le_client', self.connect),
                 (cli.certbot_main, '_install_cert', mock.Mock()),
                 (cli.display_util, 'notify', self.messages.append),
                 (cli.display_util, 'notification', lambda text, **_: self.messages.append(text))):
@@ -92,6 +96,58 @@ class RenewTest(unittest.TestCase):
     def test_nothing_due_is_not_a_failure(self):
         make_lineage(self.dir, 'fresh', 'fresh@example.com')
         self.assertEqual(self.renew(), 0)
+
+
+    def test_uses_the_server_of_each_certificate(self):
+        for name in ('a', 'b'):
+            make_lineage(self.dir, name, name + '@example.com', days_left=5)
+
+        def servers(**changes):
+            self.connect.reset_mock()
+            self.renew(**changes)
+            return [call[0][0].server for call in self.connect.call_args_list]
+        self.assertEqual(servers(), ['https://a.invalid/directory', 'https://b.invalid/directory'])
+        self.assertEqual(servers(server='https://given.invalid'), ['https://given.invalid'] * 2)
+        self.assertEqual(servers(test=True), ['https://given.invalid'] * 2)
+
+
+class RevokeTest(unittest.TestCase):
+
+    def test_private_key_is_removed(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        cert = make_lineage(folder, 'a', 'a@example.com')
+        with open(os.path.join(folder, 'live', 'a', 'privkey.pem'), 'rb') as f:
+            key = serialization.load_pem_private_key(f.read(), None)
+        pfx = os.path.join(folder, 'a.pfx')
+        with open(pfx, 'wb') as f:
+            f.write(pkcs12.serialize_key_and_certificates(
+                b'a', key, cert, None, serialization.BestAvailableEncryption(b'pw')))
+        private = os.path.join(folder, 'private')
+        os.mkdir(private)
+        used = []
+
+        def prepare_config(cli_args):
+            used.append(cli_args)
+            return None, None
+
+        def revoke(*_):
+            path = used[-1][used[-1].index('--key-path') + 1]
+            self.assertTrue(path.startswith(private))
+            with open(path, 'rb') as f:
+                self.assertIn(b'PRIVATE KEY', f.read())
+            raise errors.Error('refused')
+        args = argparse.Namespace(**dict(worker.ARG_DEFAULTS, command='revoke', cert_path=pfx,
+                                         passphrase='pw', private_dir=private))
+        with mock.patch.object(cli, 'prepare_config', prepare_config), \
+                mock.patch.object(cli.certbot_main, 'revoke', revoke):
+            with self.assertRaisesRegex(errors.Error, 'refused'):
+                cli.revoke_cert(args, None)
+            self.assertEqual(os.listdir(private), [])
+            args.passphrase = 'wrong'
+            with self.assertRaises(ValueError):
+                cli.revoke_cert(args, None)
+        self.assertEqual(os.listdir(private), [])
 
 
 class SmtpTest(unittest.TestCase):
