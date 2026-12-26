@@ -176,11 +176,16 @@ def try_lock(f):
     return True
 
 
-def _lock_dir(directory, deadline):
-    """Lock a CA directory, creating it if needed. Closing the returned file unlocks it."""
+def _lock_dir(directory, deadline, create=True):
+    """Lock a CA directory. Closing the returned file unlocks it.
+
+    A directory that does not exist is created, or None is returned.
+    """
     path = os.path.join(directory, LOCK_FILE)
     while True:
         if not os.path.isdir(directory):
+            if not create:
+                return None
             _create_private(directory)
         f = None
         try:
@@ -368,7 +373,11 @@ class DevCA:
         deadline = time.monotonic() + LOCK_TIMEOUT
         while True:
             self._follow()
-            f = _lock_dir(self.dir, deadline)
+            # A folder that the CA was moved to is not created again: if it has gone
+            # since the line above, a new CA would replace the one that was there.
+            f = _lock_dir(self.dir, deadline, create=self.home in (None, self.dir))
+            if f is None:
+                continue
             try:
                 if self._located() == self.dir:
                     return f

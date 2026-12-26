@@ -218,9 +218,9 @@ class MoveTest(unittest.TestCase):
         real_copy, real_open, issued, ready = devca._copy, devca._lock_dir, [], threading.Event()
         locked = []
 
-        def lock(directory, deadline):
+        def lock(directory, *args, **kwargs):
             ready.set()
-            f = real_open(directory, deadline)
+            f = real_open(directory, *args, **kwargs)
             locked.append(directory)
             return f
 
@@ -337,10 +337,10 @@ class MoveTest(unittest.TestCase):
         ca.ensure_root()
         real = devca._lock_dir
 
-        def lock(directory, deadline):
+        def lock(directory, *args, **kwargs):
             if directory == self.new and not os.path.exists(self.new):
                 os.makedirs(os.path.join(self.new, 'certs'))
-            return real(directory, deadline)
+            return real(directory, *args, **kwargs)
         with mock.patch.object(devca, '_lock_dir', lock), self.assertRaisesRegex(DevCAError, 'not empty'):
             ca.move(self.new)
         self.assertTrue(os.path.isdir(os.path.join(self.new, 'certs')))
@@ -352,6 +352,19 @@ class MoveTest(unittest.TestCase):
         ca.move(self.new)
         other.delete(cert_id)
         self.assertEqual(ca.list(), [])
+
+    def test_folder_that_goes_missing_before_the_lock(self):
+        ca = DevCA()
+        ca.ensure_root()
+        ca.move(self.new)
+        real = devca._lock_dir
+
+        def lock(*args, **kwargs):
+            shutil.rmtree(self.new, ignore_errors=True)
+            return real(*args, **kwargs)
+        with mock.patch.object(devca, '_lock_dir', lock), self.assertRaisesRegex(DevCAError, 'cannot be found'):
+            ca.ensure_root()
+        self.assertFalse(os.path.exists(self.new))
 
     def test_leftovers_are_reported(self):
         ca = DevCA()
