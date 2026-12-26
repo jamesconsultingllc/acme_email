@@ -41,7 +41,7 @@
   }
 
   // ---- Views -------------------------------------------------------------
-  var views = ['certificates', 'request', 'activity'];
+  var views = ['certificates', 'request', 'development', 'activity'];
 
   function route() {
     var view = location.hash.replace('#', '');
@@ -52,6 +52,7 @@
       else link.removeAttribute('aria-current');
     });
     if (view === 'certificates') loadCertificates();
+    if (view === 'development') loadDevelopment();
     window.scrollTo(0, 0);
   }
 
@@ -225,6 +226,104 @@
   });
 
   $('renew-due').addEventListener('click', function () { startJob({ command: 'renew' }); });
+
+  // ---- Local development -------------------------------------------------
+  var devForm = $('dev-form');
+
+  function devAction(action, payload, errorEl) {
+    showError(errorEl, '');
+    return request('POST', '/api/dev/' + action, payload).then(function (data) {
+      return loadDevelopment().then(function () { return data; });
+    }).catch(function (e) { showError(errorEl, e.message); return null; });
+  }
+
+  function setTrust(action, button) {
+    button.disabled = true;
+    devAction(action, {}, $('dev-page-error')).then(function (data) {
+      button.disabled = false;
+      if (!data || !data.commands.length) return;
+      var panel = $('dev-ca');
+      panel.appendChild(h('p', { text: 'This needs administrator rights. Run these commands in a terminal, then check again:' }));
+      panel.appendChild(h('pre', { text: data.commands.join('\n') }));
+      panel.appendChild(h('button', { type: 'button', class: 'btn', text: 'Check again', onclick: loadDevelopment }));
+    });
+  }
+
+  function renderCA(ca) {
+    var panel = $('dev-ca');
+    panel.textContent = '';
+    panel.className = 'ca-panel' + (ca.trusted ? ' trusted' : '');
+    var actions = h('div', { class: 'head-actions' });
+    if (ca.trusted) {
+      panel.appendChild(h('p', { class: 'ca-state', text: 'This computer trusts your development CA' }));
+      panel.appendChild(h('p', { class: 'hint', text: 'Certificates below work without browser warnings. Restart browsers that were open when you trusted it.' }));
+    } else {
+      panel.appendChild(h('p', { class: 'ca-state', text: 'This computer does not trust your development CA yet' }));
+      panel.appendChild(h('p', { class: 'hint', text: 'Trust it once, and browsers accept every certificate you create here. Your system may ask you to confirm.' }));
+    }
+    actions.appendChild(h('button', { type: 'button', class: ca.trusted ? 'btn' : 'btn primary',
+      text: ca.trusted ? 'Stop trusting' : 'Trust on this computer',
+      onclick: function (e) { setTrust(ca.trusted ? 'untrust' : 'trust', e.currentTarget); } }));
+    if (ca.exists) actions.appendChild(h('a', { class: 'btn', href: '/api/dev/root', download: 'rootCA.crt', text: 'Download root certificate' }));
+    panel.appendChild(actions);
+    if (ca.exists) {
+      var facts = h('dl', { class: 'facts' });
+      fact(facts, 'Stored in', ca.dir, true);
+      fact(facts, 'Expires', day(ca.root_not_after));
+      fact(facts, 'SHA-256 fingerprint', ca.root_fingerprint, true);
+      panel.appendChild(facts);
+      panel.appendChild(h('p', { class: 'hint', text: 'Never share rootCA-key.pem from that folder: whoever has it can impersonate any site to this computer. To trust the CA on a phone or in a container, use the root certificate.' }));
+    }
+  }
+
+  function devCard(cert) {
+    var card = h('article', { class: 'cert ' + cert.status },
+      h('div', { class: 'cert-top' }, h('h2', { class: 'cert-emails', text: cert.names.join(', ') }),
+        h('span', { class: 'cert-state', text: stateText(cert) })));
+    var actions = h('div', { class: 'cert-actions' });
+    if (cert.status !== 'unreadable') {
+      card.appendChild(lifeBar(cert));
+      actions.appendChild(h('a', { class: 'btn', text: 'Download .pfx', download: cert.id + '.pfx',
+        href: '/api/dev/' + encodeURIComponent(cert.id) + '/pfx' }));
+      actions.appendChild(h('button', { type: 'button', class: 'btn', text: 'Renew', onclick: function () {
+        if (!cert.pfx_passphrase) return devAction('create', { names: cert.names }, $('dev-page-error'));
+        // The passphrase is not stored, so it has to be entered again.
+        devForm.elements.names.value = cert.names.join('\n');
+        showError($('dev-error'), 'Enter the passphrase for the new .pfx, then create the certificate again.');
+        devForm.elements.passphrase.focus();
+      } }));
+    }
+    actions.appendChild(h('button', { type: 'button', class: 'btn danger', text: 'Delete', onclick: function () {
+      if (window.confirm('Delete the certificate and private key for ' + cert.names.join(', ') + '?')) {
+        devAction('delete', { id: cert.id }, $('dev-page-error'));
+      }
+    } }));
+    card.appendChild(actions);
+    var facts = h('dl', { class: 'facts' });
+    fact(facts, 'Certificate', cert.cert_path, true);
+    fact(facts, 'Private key', cert.key_path, true);
+    fact(facts, 'PFX', cert.pfx_path, true);
+    fact(facts, 'SHA-256 fingerprint', cert.fingerprint, true);
+    card.appendChild(h('details', {}, h('summary', { text: 'File locations' }), facts));
+    return card;
+  }
+
+  function loadDevelopment() {
+    return request('GET', '/api/dev').then(function (data) {
+      renderCA(data.ca);
+      var list = $('dev-list');
+      list.textContent = '';
+      data.certificates.forEach(function (cert) { list.appendChild(devCard(cert)); });
+    }).catch(function (e) { showError($('dev-page-error'), e.message); });
+  }
+
+  devForm.addEventListener('submit', function (event) {
+    event.preventDefault();
+    devAction('create', {
+      names: devForm.elements.names.value.split(/[\s,;]+/).filter(Boolean),
+      passphrase: devForm.elements.passphrase.value
+    }, $('dev-error')).then(function (cert) { if (cert) devForm.reset(); });
+  });
 
   // ---- Jobs --------------------------------------------------------------
   var job = null;        // { id, next, status }

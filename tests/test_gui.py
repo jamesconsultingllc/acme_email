@@ -59,7 +59,8 @@ class GuiTest(unittest.TestCase):
         self.dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.dir, True)
         self.app = App(config_dir=self.dir, work_dir=os.path.join(self.dir, 'work'),
-                       logs_dir=os.path.join(self.dir, 'logs'), worker_cmd=WORKER)
+                       logs_dir=os.path.join(self.dir, 'logs'), worker_cmd=WORKER,
+                       ca_dir=os.path.join(self.dir, 'devca'))
         self.app.serve_in_thread()
         self.addCleanup(self.app.close)
         self.cookie = '%s=%s' % (COOKIE, self.app.token)
@@ -150,6 +151,25 @@ class GuiTest(unittest.TestCase):
         self.assertEqual([e['text'] for e in snap['events'] if e['type'] == 'notify'],
                          ['Challenge sent to me@example.com'])
         self.assertFalse(any('"x"' in json.dumps(e) for e in snap['events']))
+
+    def test_development_certificates(self):
+        self.assertFalse(json.loads(self.call('GET', '/api/dev')[1])['ca']['exists'])
+        self.assertEqual(self.call('GET', '/api/dev/root')[0].status, 404)
+        response, data = self.call('POST', '/api/dev/create', dict(names=['localhost', '127.0.0.1']))
+        self.assertEqual(response.status, 201)
+        cert_id = json.loads(data)['id']
+        state = json.loads(self.call('GET', '/api/dev')[1])
+        self.assertEqual(state['certificates'][0]['names'], ['localhost', '127.0.0.1'])
+        self.assertEqual(self.call('GET', '/api/dev/%s/pfx' % cert_id)[0].status, 200)
+        root = self.call('GET', '/api/dev/root')[1]
+        self.assertIn(b'BEGIN CERTIFICATE', root)
+        self.assertNotIn(b'PRIVATE KEY', root)
+        self.assertEqual(self.call('GET', '/api/dev/..%2F..%2Fx/pfx')[0].status, 404)
+        self.assertEqual(self.call('POST', '/api/dev/delete', dict(id='../..'))[0].status, 400)
+        self.assertEqual(self.call('POST', '/api/dev/create', dict(names=['https://x']))[0].status, 400)
+        self.assertEqual(self.call('POST', '/api/dev/create', dict(names=['x.test']), cookie=False)[0].status, 403)
+        self.assertEqual(self.call('POST', '/api/dev/delete', dict(id=cert_id))[0].status, 200)
+        self.assertEqual(json.loads(self.call('GET', '/api/dev')[1])['certificates'], [])
 
     def test_failure_and_cancel(self):
         body = dict(command='cert', emails=['me@example.com'], agree_tos=True, dry_run=True)

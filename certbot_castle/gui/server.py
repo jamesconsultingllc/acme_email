@@ -11,6 +11,7 @@ import json
 import os
 import platform
 import secrets
+import shlex
 import sys
 import threading
 from http import cookies
@@ -18,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from certbot_castle import __version__
+from certbot_castle.devca import DevCA, DevCAError
 from certbot_castle.gui import certs
 from certbot_castle.gui.jobs import JobError, JobManager, build_job
 
@@ -33,13 +35,14 @@ MAX_BODY = 1 << 20
 
 class App:
     def __init__(self, config_dir=None, work_dir=None, logs_dir=None, port=0,
-                 worker_cmd=None):
+                 worker_cmd=None, ca_dir=None):
         base = os.getcwd()
         self.config_dir = os.path.abspath(config_dir or base)
         self.dirs = dict(
             config_dir=self.config_dir,
             work_dir=os.path.abspath(work_dir or os.path.join(base, 'workdir')),
             logs_dir=os.path.abspath(logs_dir or os.path.join(base, 'logs')))
+        self.devca = DevCA(ca_dir)
         self.token = secrets.token_urlsafe(32)
         self.jobs = JobManager(self.dirs, worker_cmd=worker_cmd)
         self.httpd = ThreadingHTTPServer(('127.0.0.1', port), _make_handler(self))
@@ -172,7 +175,21 @@ def _make_handler(app):
             if path == '/api/certificates':
                 return self._json(dict(certificates=certs.list_certificates(app.config_dir)))
 
+            if path == '/api/dev':
+                return self._json(dict(ca=app.devca.state(), certificates=app.devca.list()))
+            if path == '/api/dev/root':
+                # Only the certificate; the root key is never served.
+                if not app.devca.exists():
+                    return self._error(404, 'There is no development CA yet.')
+                return self._download(app.devca.root_path, 'rootCA.crt', 'application/x-x509-ca-cert')
+
             parts = [unquote(p) for p in path.split('/')[1:]]
+            if len(parts) == 4 and parts[:2] == ['api', 'dev'] and parts[3] == 'pfx':
+                try:
+                    cert = app.devca.get(parts[2])
+                except DevCAError as e:
+                    return self._error(404, str(e))
+                return self._download(cert['pfx_path'], '%s.pfx' % cert['id'], 'application/x-pkcs12')
             if len(parts) == 4 and parts[:2] == ['api', 'certificates'] and parts[3] == 'pfx':
                 return self._download_pfx(parts[2])
             if len(parts) == 3 and parts[:2] == ['api', 'jobs']:
@@ -190,11 +207,33 @@ def _make_handler(app):
             path = certs.latest_pfx(app.config_dir, name)
             if not path:
                 return self._error(404, 'No .pfx file has been generated for this certificate.')
-            with open(path, 'rb') as f:
-                data = f.read()
-            filename = quote('%s.pfx' % name)
-            self._send(200, data, 'application/x-pkcs12', headers=[
-                ('Content-Disposition', "attachment; filename*=UTF-8''%s" % filename)])
+            return self._download(path, '%s.pfx' % name, 'application/x-pkcs12')
+
+        def _download(self, path, filename, content_type):
+            try:
+                with open(path, 'rb') as f:
+                    data = f.read()
+            except OSError:
+                return self._error(404, 'The file is missing.')
+            return self._send(200, data, content_type, headers=[
+                ('Content-Disposition', "attachment; filename*=UTF-8''%s" % quote(filename))])
+
+        def _dev_action(self, action, payload):
+            if action == 'create':
+                names = payload.get('names')
+                if not isinstance(names, list):
+                    raise JobError('Malformed request.')
+                passphrase = payload.get('passphrase')
+                return self._json(app.devca.issue(
+                    names, passphrase=str(passphrase) if passphrase else None), 201)
+            if action == 'delete':
+                app.devca.delete(str(payload.get('id')))
+                return self._json(dict(ok=True))
+            if action in ('trust', 'untrust'):
+                commands = app.devca.set_trust(action == 'trust', interactive=False)
+                return self._json(dict(commands=[
+                    ' '.join(shlex.quote(part) for part in command) for command in commands]))
+            return self._error(404, 'Not found.')
 
         def do_POST(self):  # pylint: disable=invalid-name
             raw = self._read_body()
@@ -209,6 +248,8 @@ def _make_handler(app):
             parts = urlsplit(self.path).path.split('/')[1:]
             try:
                 payload = self._parse(raw)
+                if len(parts) == 3 and parts[:2] == ['api', 'dev']:
+                    return self._dev_action(parts[2], payload)
                 if parts == ['api', 'jobs']:
                     command, args, title, on_success = build_job(payload, app.config_dir)
                     job = app.jobs.start(command, args, title, on_success)
@@ -223,7 +264,7 @@ def _make_handler(app):
                     if parts[3] == 'cancel':
                         app.jobs.cancel(job)
                         return self._json(dict(ok=True))
-            except JobError as e:
+            except (JobError, DevCAError) as e:
                 return self._error(400, str(e))
             return self._error(404, 'Not found.')
 

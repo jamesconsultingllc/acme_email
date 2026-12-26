@@ -23,6 +23,7 @@
     </div>
     <a class="nav-link" href="#certificates" data-view="certificates">Certificates</a>
     <a class="nav-link" href="#request" data-view="request">Request a certificate</a>
+    <a class="nav-link" href="#development" data-view="development">Local development</a>
     <a class="nav-link" href="#activity" data-view="activity">Activity<span id="activity-dot" class="dot" hidden></span></a>
     <div class="rail-foot">
       <p>Keys and passwords stay on this computer.</p>
@@ -138,6 +139,24 @@
           <button type="submit" class="btn primary">Request certificate</button>
         </div>
       </form>
+    </section>
+
+    <section id="view-development" class="view" hidden>
+      <header class="view-head"><h1>Local development</h1></header>
+      <p class="hint">HTTPS certificates for sites you run yourself, signed by a certificate authority that exists only on this computer. Nothing is sent to a server.</p>
+      <p class="form-error" id="dev-page-error" role="alert" hidden></p>
+      <div id="dev-ca" class="ca-panel"></div>
+
+      <form id="dev-form" class="dev-form" novalidate>
+        <h2>Create a certificate</h2>
+        <label for="dev-names" class="hint">Host names, wildcards or IP addresses, one per line. All of them go into one certificate.</label>
+        <textarea id="dev-names" name="names" rows="3" spellcheck="false" autocomplete="off" placeholder="localhost&#10;127.0.0.1&#10;*.myapp.test"></textarea>
+        <label class="dev-pass">Passphrase for the .pfx<input name="passphrase" type="password" autocomplete="new-password" placeholder="Optional"></label>
+        <p class="form-error" id="dev-error" role="alert" hidden></p>
+        <div class="form-actions"><button type="submit" class="btn primary">Create certificate</button></div>
+      </form>
+      <div id="dev-list" class="cert-list"></div>
+      <p class="aside hint">A name must also lead to this computer. <code>localhost</code> always does; other names need a line in your hosts file or a DNS record pointing to 127.0.0.1.</p>
     </section>
 
     <section id="view-activity" class="view" hidden>

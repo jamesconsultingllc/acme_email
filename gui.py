@@ -19,6 +19,7 @@ def parse_args():
     parser.add_argument('-c', '--config-dir', help='Configuration directory (default: current directory)')
     parser.add_argument('-w', '--work-dir', help='Working directory (default: ./workdir)')
     parser.add_argument('-l', '--logs-dir', help='Logs directory (default: ./logs)')
+    parser.add_argument('--ca-dir', help='Directory of the development CA (default: a per-user directory)')
     parser.add_argument('--port', type=int, default=0,
                         help='Port on 127.0.0.1 to listen on (default: any free port)')
     parser.add_argument('--browser', action='store_true',
@@ -47,7 +48,7 @@ def open_window(app):
 def main():
     args = parse_args()
     app = App(config_dir=args.config_dir, work_dir=args.work_dir,
-              logs_dir=args.logs_dir, port=args.port)
+              logs_dir=args.logs_dir, port=args.port, ca_dir=args.ca_dir)
     app.serve_in_thread()
     print('ACME Email S/MIME interface: %s' % app.entry_url)
     print('Certificates are stored in %s' % app.config_dir)
