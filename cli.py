@@ -315,7 +315,10 @@ def renew_certs(args, config):
         if not args.server and not args.test and lineage.server:
             # certbot keeps the server from the command line, but prepare_cli_args always
             # passes one. Renew where the certificate came from, such as the staging server.
+            # Passing a server also makes certbot ignore the saved account, and it would
+            # ask which one to use when there are several.
             lineage_config.server = lineage.server
+            lineage_config.account = lineage.configuration['renewalparams'].get('account')
         if not only_cert_name and _serial(lineage.cert_path) in revoked:
             display_util.notification(f"Skipping {lineage.lineagename}: it was revoked.", pause=False)
             continue
@@ -328,7 +331,15 @@ def renew_certs(args, config):
             logger.info("Could not choose appropriate plugin for %s: %s", renewal_file, e)
             failed.append((lineage.lineagename, lineage.fullchain_path, str(e)))
             continue
-        le_client = certbot_main._init_le_client(lineage_config, auth, installer)
+        try:
+            le_client = certbot_main._init_le_client(lineage_config, auth, installer)
+        except errors.Error as e:  # such as a saved account that no longer exists
+            failed.append((lineage.lineagename, lineage.fullchain_path, str(e)))
+            display_util.notification(
+                f"Failed to renew certificate {lineage.lineagename} with error: {e}",
+                pause=False
+            )
+            continue
 
         emails = _extract_emails_from_cert(lineage.cert_path)
         if not emails:

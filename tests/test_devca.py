@@ -129,6 +129,27 @@ class DevCATest(unittest.TestCase):
                 DevCA(self.ca.dir).issue(['localhost'])
         self.ca.issue(['localhost'])
 
+    def test_trust_changes_do_not_mix(self):
+        self.ca.ensure_root()
+        other = DevCA(self.ca.dir)  # as another process would
+        trusted, refused = [False], []
+
+        def run(command, capture=True):
+            with mock.patch.object(devca, 'LOCK_TIMEOUT', 0.1):
+                try:
+                    other.set_trust(False)
+                except DevCAError as e:
+                    refused.append(str(e))
+            trusted[0] = True
+            return True, ''
+        with mock.patch.object(devca, '_run', run), \
+                mock.patch.object(DevCA, 'is_trusted', lambda _: trusted[0]), \
+                mock.patch.object(DevCA, 'trust_commands', lambda *_, **__: [['trust']]), \
+                mock.patch.object(DevCA, '_set_nss_trust', lambda *_: []):
+            self.assertEqual(self.ca.set_trust(True), ([], []))
+        self.assertEqual(len(refused), 1)
+        self.assertIn('Another program', refused[0])
+
     @unittest.skipUnless(sys.platform.startswith('linux') and shutil.which('certutil'), 'needs NSS certutil')
     def test_browser_databases(self):
         good, bad = (os.path.join(self.dir, name) for name in ('good', 'bad'))

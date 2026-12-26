@@ -371,12 +371,13 @@ class JobManager:
 
         Waits for an action running under while_idle, such as a folder change,
         or under tracked, so that it is never cut short, and for the cancelled
-        worker, so that its temporary files are removed.
+        worker, so that its temporary files are removed. A trust change can wait
+        for the user to answer a system dialog, so there is no time limit.
         """
         with self.lock:
             self.closed = True
             job = self.current
-            self.actions_done.wait_for(lambda: not self.actions, timeout=60)
+            self.actions_done.wait_for(lambda: not self.actions)
         if job and job.status == 'running':
             self.cancel(job)
             try:

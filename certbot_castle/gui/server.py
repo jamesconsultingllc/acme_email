@@ -204,17 +204,16 @@ class App:
         new_dirs = dict(config_dir=new,
                         work_dir=folders.rebase(old['work_dir'], old['config_dir'], new),
                         logs_dir=folders.rebase(old['logs_dir'], old['config_dir'], new))
-        undo = folders.prepare(old, new_dirs, copy)
-        previous = _read_text(self.folder_setting)
-        try:
-            if self.folder_setting:
-                instance.write_private_file(self.folder_setting, new + '\n')
-            if self.on_folder_change:
-                self.on_folder_change(old, new_dirs)
-        except Exception as e:  # pylint: disable=broad-except
-            _restore_text(self.folder_setting, previous)
-            undo()
-            raise JobError('Could not switch to %s: %s' % (new, e))
+        with folders.prepared(old, new_dirs, copy):
+            previous = _read_text(self.folder_setting)
+            try:
+                if self.folder_setting:
+                    instance.write_private_file(self.folder_setting, new + '\n')
+                if self.on_folder_change:
+                    self.on_folder_change(old, new_dirs)
+            except Exception as e:  # pylint: disable=broad-except
+                _restore_text(self.folder_setting, previous)
+                raise JobError('Could not switch to %s: %s' % (new, e))
         self.dirs.update(new_dirs)  # shared with the job manager
         self.config_dir = new
 

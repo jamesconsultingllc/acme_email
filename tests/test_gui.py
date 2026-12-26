@@ -370,7 +370,8 @@ class GuiTest(unittest.TestCase):
         def dirs(base):
             return dict(config_dir=base, work_dir=os.path.join(base, 'work'),
                         logs_dir=os.path.join(base, 'logs'))
-        folders.prepare(dirs(alias), dirs(new), True)
+        with folders.prepared(dirs(alias), dirs(new), True):
+            pass
         shutil.rmtree(real)
         with open(os.path.join(new, 'renewal', 'me_example.com.conf'), encoding='utf-8') as f:
             self.assertIn('archive_dir = %s' % os.path.join(new, 'archive', 'me_example.com'), f.read())
@@ -535,9 +536,12 @@ class GuiTest(unittest.TestCase):
             self.assertTrue(entered.wait(10))
             self.assertEqual(self.call('POST', '/api/stop', dict(idle_only=True))[0].status, 409)
             stop = threading.Thread(target=self.app.jobs.shutdown)
-            stop.start()
-            stop.join(0.3)
+            with mock.patch.object(self.app.jobs.actions_done, 'wait_for',
+                                   wraps=self.app.jobs.actions_done.wait_for) as wait_for:
+                stop.start()
+                stop.join(0.3)
             self.assertTrue(stop.is_alive())
+            self.assertEqual((len(wait_for.call_args[0]), wait_for.call_args[1]), (1, {}))  # no time limit
             response, data = self.call('POST', '/api/dev/create', dict(names=['y.test']))
             self.assertEqual(response.status, 400)
             self.assertIn('stopping', json.loads(data)['error'])
@@ -575,6 +579,30 @@ class GuiTest(unittest.TestCase):
         finally:
             other.communicate()
         self.assertEqual(self.call('POST', '/api/folder', dict(path=new, copy=True))[0].status, 200)
+
+    def test_new_folder_is_locked_until_the_switch_is_done(self):
+        make_lineage(self.dir, 'me_example.com', 'me@example.com')
+        elsewhere = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, elsewhere, True)
+        new = os.path.join(os.path.realpath(elsewhere), 'certs')
+        code = ('import sys; from certbot import errors; from certbot._internal import lock\n'
+                'try: lock.lock_dir(sys.argv[1]).release()\nexcept errors.LockError: sys.exit(7)')
+        locked = []
+
+        def switch(old, new_dirs):
+            for folder in (self.dir, new):
+                locked.append(subprocess.run([sys.executable, '-W', 'ignore', '-c', code, folder],
+                                             check=False).returncode)
+            with open(os.path.join(new, 'theirs.txt'), 'w', encoding='utf-8') as f:
+                f.write('x')
+            raise OSError('no')
+        self.app.on_folder_change = switch
+        self.assertEqual(self.call('POST', '/api/folder', dict(path=new, copy=True))[0].status, 400)
+        self.assertEqual(locked, [7, 7])
+        self.assertEqual(os.listdir(new), ['theirs.txt'])  # only the copy is removed
+        self.app.on_folder_change = None
+        self.assertEqual(self.call('POST', '/api/folder', dict(path=new, copy=True))[0].status, 200)
+        self.assertNotIn('.certbot.lock', os.listdir(new))
 
     def test_copy_refuses_junctions(self):
         make_lineage(self.dir, 'me_example.com', 'me@example.com')
