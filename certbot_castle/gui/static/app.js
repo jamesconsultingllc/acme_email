@@ -76,7 +76,7 @@
   }
 
   // ---- Views -------------------------------------------------------------
-  var views = ['certificates', 'request', 'development', 'activity', 'folder'];
+  var views = ['certificates', 'request', 'development', 'activity'];
   var stopped = false;
 
   function route() {
@@ -170,8 +170,13 @@
     return card;
   }
 
+  var listRequest = 0;
+
   function loadCertificates() {
+    // A late answer to an earlier request can be for the previous folder.
+    var current = ++listRequest;
     return request('GET', '/api/certificates').then(function (data) {
+      if (current !== listRequest) return;
       var list = $('cert-list');
       list.textContent = '';
       if (!data.certificates.length) {
@@ -182,6 +187,7 @@
       data.certificates.forEach(function (cert) { list.appendChild(certCard(cert)); });
       $('renew-due').hidden = !data.certificates.length;
     }).catch(function (e) {
+      if (current !== listRequest) return;
       $('cert-list').textContent = '';
       $('cert-list').appendChild(h('p', { class: 'form-error', text: e.message }));
     });
@@ -418,8 +424,12 @@
     return card;
   }
 
+  var devRequest = 0;
+
   function loadDevelopment() {
+    var current = ++devRequest;  // see loadCertificates
     return request('GET', '/api/dev').then(function (data) {
+      if (current !== devRequest) return;
       renderCA(data.ca);
       var list = $('dev-list');
       list.textContent = '';
@@ -429,7 +439,7 @@
       $('dev-hosts').hidden = !data.hosts.writable;
       $('dev-hosts-help').hidden = data.hosts.writable;
       if (data.hosts.error) showError($('dev-page-error'), data.hosts.error);
-    }).catch(function (e) { showError($('dev-page-error'), e.message); });
+    }).catch(function (e) { if (current === devRequest) showError($('dev-page-error'), e.message); });
   }
 
   devForm.addEventListener('submit', function (event) {
@@ -757,6 +767,7 @@
     var body = { path: path, copy: folderForm.elements.copy.checked };
     folderRequest('/api/folder', body, 'Switching certificate folders…', function (data) {
       setFolder(data.config_dir);
+      loadCertificates();
       folderForm.elements.path.value = '';
       folderStatus.classList.add('success');
       folderStatus.textContent = (data.copied ? 'Your certificates were copied. ' : '') +
