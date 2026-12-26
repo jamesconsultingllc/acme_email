@@ -432,8 +432,14 @@ class DevCA:
         which happens on Linux when sudo is needed and there is no terminal to
         ask on, and a message for each browser database that was not changed.
         """
+        # One change at a time, or the system and the browsers could end up different.
+        with self._exclusive():
+            return self._set_trust(trusted, interactive)
+
+    def _set_trust(self, trusted, interactive):
+        """Call inside _exclusive()."""
         if trusted:
-            self.ensure_root()
+            self._ensure_root()
         commands = self.trust_commands(remove=not trusted)
         if commands[0][0] == 'sudo' and not interactive:
             problems = self._set_nss_trust(trusted)

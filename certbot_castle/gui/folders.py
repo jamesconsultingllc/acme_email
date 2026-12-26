@@ -92,33 +92,56 @@ def _locked(folder):
         held.release()
 
 
-def prepare(old_dirs, new_dirs, copy):
+@contextlib.contextmanager
+def _created(folder):
+    """Create folder if needed. When the block fails it is removed again, unless it is in use."""
+    existed = os.path.isdir(folder)
+    if not existed:
+        try:
+            filesystem.makedirs(folder, 0o700)
+        except OSError as e:
+            raise JobError('Could not create %s: %s' % (folder, e))
+    try:
+        yield
+    except BaseException:
+        if not existed:
+            with contextlib.suppress(OSError):
+                os.rmdir(folder)  # keeps anything that another program put there
+        raise
+
+
+@contextlib.contextmanager
+def prepared(old_dirs, new_dirs, copy):
     """Create the new folder and, when asked, copy certbot's data into it.
 
-    Returns a function that removes everything this created.
+    The block then does the rest of the switch. When it fails, everything that
+    was created here is removed. While copying, both folders stay locked until
+    the block ends, so nothing but this can have written what is removed.
     """
-    if not copy or not os.path.isdir(old_dirs['config_dir']):
-        return _prepare(old_dirs, new_dirs, copy)
-    with _locked(old_dirs['config_dir']):
-        if not os.path.isdir(new_dirs['config_dir']):
-            return _prepare(old_dirs, new_dirs, copy)  # nothing else can know it yet
-        with _locked(new_dirs['config_dir']):
-            return _prepare(old_dirs, new_dirs, copy)
+    src, dst = old_dirs['config_dir'], new_dirs['config_dir']
+    copy = copy and os.path.isdir(src)
+    with contextlib.ExitStack() as stack:
+        if copy:
+            stack.enter_context(_locked(src))
+        stack.enter_context(_created(dst))
+        if copy:
+            stack.enter_context(_locked(dst))
+            stack.enter_context(_copied(old_dirs, new_dirs))
+        yield
 
 
-def _prepare(old_dirs, new_dirs, copy):
-    """Create the new folder and, when asked, copy certbot's data into it.
+@contextlib.contextmanager
+def _copied(old_dirs, new_dirs):
+    """Copy certbot's data, and remove the copy when the block fails.
 
     The copy does not depend on the old folder: links are rebuilt to point
     inside the copy, and renewal settings are rewritten to name the new folder.
-    Returns a function that removes everything this created.
     """
     src, dst = old_dirs['config_dir'], new_dirs['config_dir']
-    existed = os.path.isdir(dst)
-    if copy and existed and has_data(dst):
+    if has_data(dst):
         raise JobError('%s already holds certificates. Choose an empty folder, or untick copying '
                        'to use the certificates that are there.' % dst)
-    entries = [name for name in DATA_ENTRIES if os.path.lexists(os.path.join(src, name))] if copy else []
+    entries = [name for name in DATA_ENTRIES if os.path.lexists(os.path.join(src, name))]
     _refuse_junctions(src, entries)
     links = _links(src, entries)
     created = []
@@ -128,9 +151,6 @@ def _prepare(old_dirs, new_dirs, copy):
             _remove(path)
 
     try:
-        if not existed:
-            filesystem.makedirs(dst, 0o700)
-            created.append(dst)
         if entries:
             # Copied into a folder only this user can open, so no one else can read a
             # private key before its own permissions are restored.
@@ -160,7 +180,11 @@ def _prepare(old_dirs, new_dirs, copy):
     except Exception as e:  # pylint: disable=broad-except
         undo()
         raise JobError('Could not copy the certificates to %s: %s' % (dst, e))
-    return undo
+    try:
+        yield
+    except BaseException:
+        undo()
+        raise
 
 
 def _remove(path):

@@ -31,7 +31,8 @@ class RenewTest(unittest.TestCase):
         self.client.obtain_certificate_from_csr.return_value = (b'cert', b'chain')
         self.unreadable = set()
         self.connect = mock.Mock(return_value=self.client)
-        config = argparse.Namespace(config_dir=self.dir, dry_run=False, server='https://given.invalid')
+        config = argparse.Namespace(config_dir=self.dir, dry_run=False, server='https://given.invalid',
+                                    account=None)
 
         def reconstitute(_, path):
             name = os.path.basename(path)[:-len('.conf')]
@@ -40,7 +41,8 @@ class RenewTest(unittest.TestCase):
             live = os.path.join(self.dir, 'live', name)
             return mock.Mock(lineagename=name, cert_path=os.path.join(live, 'cert.pem'),
                              key_path=os.path.join(live, 'privkey.pem'), fullchain_path=live,
-                             server='https://%s.invalid/directory' % name)
+                             server='https://%s.invalid/directory' % name,
+                             configuration=dict(renewalparams=dict(account='account-of-' + name)))
         for target, name, value in (
                 (cli, 'root_cert_advise', mock.Mock()),
                 (cli, 'prepare_cli_args', mock.Mock(return_value=[])),
@@ -105,10 +107,19 @@ class RenewTest(unittest.TestCase):
         def servers(**changes):
             self.connect.reset_mock()
             self.renew(**changes)
-            return [call[0][0].server for call in self.connect.call_args_list]
-        self.assertEqual(servers(), ['https://a.invalid/directory', 'https://b.invalid/directory'])
-        self.assertEqual(servers(server='https://given.invalid'), ['https://given.invalid'] * 2)
-        self.assertEqual(servers(test=True), ['https://given.invalid'] * 2)
+            return [(call[0][0].server, call[0][0].account) for call in self.connect.call_args_list]
+        self.assertEqual(servers(), [('https://a.invalid/directory', 'account-of-a'),
+                                     ('https://b.invalid/directory', 'account-of-b')])
+        self.assertEqual(servers(server='https://given.invalid'), [('https://given.invalid', None)] * 2)
+        self.assertEqual(servers(test=True), [('https://given.invalid', None)] * 2)
+
+    def test_missing_account_does_not_stop_the_others(self):
+        for name in ('a', 'b'):
+            make_lineage(self.dir, name, name + '@example.com', days_left=5)
+        self.connect.side_effect = [errors.AccountNotFound('no account a'), self.client]
+        with self.assertRaisesRegex(errors.Error, '1 renew failure.*a: no account a'):
+            self.renew()
+        self.assertEqual(self.client.obtain_certificate_from_csr.call_count, 1)
 
 
 class RevokeTest(unittest.TestCase):
