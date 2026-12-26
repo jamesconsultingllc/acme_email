@@ -366,6 +366,25 @@ class MoveTest(unittest.TestCase):
             ca.ensure_root()
         self.assertFalse(os.path.exists(self.new))
 
+    def test_cleanup_keeps_the_lock_of_another_program(self):
+        ca = DevCA()
+        ca.ensure_root()
+        ca.move(self.new)
+        real, calls, held = devca._discard, [], []
+
+        def discard(directory, *args, **kwargs):
+            calls.append(directory)
+            if len(calls) == 2:  # after the move released the folder, another one starts
+                held.append(devca._lock_dir(directory, 0))
+            real(directory, *args, **kwargs)
+        with mock.patch.object(devca, '_discard', discard):
+            ca.move(os.path.join(self.base, 'third'))
+        self.assertEqual(calls, [self.new, self.new])
+        self.addCleanup(held[0].close)
+        self.assertTrue(os.path.exists(os.path.join(self.new, '.lock')))
+        with self.assertRaisesRegex(DevCAError, 'Another program'):
+            devca._lock_dir(self.new, 0)
+
     def test_leftovers_are_reported(self):
         ca = DevCA()
         ca.issue(['localhost'])

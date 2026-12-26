@@ -207,10 +207,15 @@ def _lock_dir(directory, deadline, create=True):
         time.sleep(0.05)
 
 
-def _discard(directory):
-    """Remove a CA directory that holds nothing but its lock file."""
+def _discard(directory, locked):
+    """Remove a CA directory that holds nothing but its lock file.
+
+    locked: whether the caller holds the lock. Without it, the file could be the
+    lock of another program by now. Windows refuses to delete it in that case, and
+    also while the caller has it open, so there this is called again afterwards.
+    """
     with contextlib.suppress(OSError):
-        if os.listdir(directory) == [LOCK_FILE]:
+        if (locked or os.name == 'nt') and os.listdir(directory) == [LOCK_FILE]:
             os.remove(os.path.join(directory, LOCK_FILE))
         os.rmdir(directory)
 
@@ -422,17 +427,19 @@ class DevCA:
                         left = self._move_contents(old, target)
                     except BaseException:
                         if not existed:
-                            _discard(target)
+                            _discard(target, locked=True)
                         raise
                     self._use(target)
-            except OSError as e:
+            except (OSError, DevCAError) as e:
                 if not existed:
-                    _discard(target)
+                    _discard(target, locked=False)
+                if isinstance(e, DevCAError):
+                    raise
                 raise DevCAError('Could not move the development certificates to %s: %s' % (target, e))
             if old != self.home:
-                _discard(old)
+                _discard(old, locked=True)
         if old != self.home:
-            _discard(old)  # Windows cannot delete the lock file while it is open
+            _discard(old, locked=False)
         if left:
             return ('The development certificates were moved, but the old copy in %s could not be '
                     'deleted completely. Delete these yourself: %s.' % (old, ', '.join(left)))
