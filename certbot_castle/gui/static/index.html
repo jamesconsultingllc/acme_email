@@ -165,6 +165,20 @@
       </form>
       <div id="dev-list" class="cert-list"></div>
       <p class="aside hint" id="dev-hosts-help">A name must also lead to this computer. <code>localhost</code> always does; other names need a line in your hosts file or a DNS record pointing to 127.0.0.1.</p>
+
+      <form id="dev-folder-form" class="form dev-folder" novalidate hidden>
+        <h2>Development certificate folder</h2>
+        <p class="folder-current" id="dev-folder-current"></p>
+        <p class="hint" id="dev-folder-hint">Moves the CA and all development certificates. The CA stays trusted. Afterwards, change the file paths in the settings of your own apps. Choose a folder that is not shared, synced or in a Git repository.</p>
+        <label for="dev-folder-path">New folder</label>
+        <div class="folder-pick">
+          <input id="dev-folder-path" name="path" autocomplete="off" spellcheck="false" aria-describedby="dev-folder-hint">
+          <button type="button" class="btn" id="dev-folder-browse" hidden>Browse…</button>
+        </div>
+        <p class="form-error" id="dev-folder-error" role="alert" hidden></p>
+        <p class="folder-done" id="dev-folder-done" role="status"></p>
+        <div class="form-actions"><button type="submit" class="btn primary">Move to this folder</button></div>
+      </form>
     </section>
 
     <section id="view-activity" class="view" hidden>
@@ -181,8 +195,9 @@
 
     <section id="view-folder" class="view" hidden>
       <header class="view-head"><h1>Certificate folder</h1></header>
-      <p>Your certificates, private keys and ACME account are stored in:</p>
+      <p>Your email certificates, private keys and ACME account are stored in:</p>
       <p class="folder-current" id="folder-current"></p>
+      <p class="hint">Development certificates have a folder of their own. You can change it under <a href="#development">Local development</a>.</p>
       <form id="folder-form" class="form" novalidate>
         <fieldset>
           <legend>Use another folder</legend>

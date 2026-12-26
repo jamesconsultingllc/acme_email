@@ -320,7 +320,55 @@
     }
   }
 
-  function devCard(cert, hosts) {
+  /** The address to open: a real name if there is one, else what a wildcard or IP gives. */
+  function devHost(names) {
+    var isIP = function (name) { return /^[\d.]+$/.test(name) || name.indexOf(':') >= 0; };
+    var name = names.filter(function (n) { return n.indexOf('*') < 0 && !isIP(n); })[0] ||
+      names.filter(function (n) { return n.indexOf('*') === 0; })[0] || names[0];
+    if (name.indexOf(':') >= 0) return '[' + name + ']';
+    return name.replace('*', 'app');
+  }
+
+  function example(title, file, text, run) {
+    var button = h('button', { type: 'button', class: 'btn', text: 'Copy', onclick: function () { copyText(text, button); } });
+    return h('section', { class: 'example' }, h('h3', { text: title }),
+      h('p', {}, 'Add this to ', h('code', { text: file }), ':'), h('pre', { text: text }), button, h('p', { text: run }));
+  }
+
+  /** How to use the certificate, with its own paths filled in. */
+  function devUsage(cert, ca) {
+    var host = 'https://' + devHost(cert.names);
+    var kestrel = { Kestrel: { Certificates: { Default: { Path: cert.cert_path, KeyPath: cert.key_path } } } };
+    var vite = [
+      "import { readFileSync } from 'node:fs'",
+      "import react from '@vitejs/plugin-react'",
+      "import { defineConfig } from 'vite'",
+      '',
+      'export default defineConfig({',
+      '  plugins: [react()],',
+      '  server: {',
+      "    host: '127.0.0.1',",
+      '    port: 5173,',
+      '    https: {',
+      '      cert: readFileSync(' + JSON.stringify(cert.cert_path) + '),',
+      '      key: readFileSync(' + JSON.stringify(cert.key_path) + '),',
+      '    },',
+      '  },',
+      '})'
+    ].join('\n');
+    var steps = h('ul', { class: 'steps' });
+    if (!ca.trusted) steps.appendChild(h('li', { text: 'First choose Trust on this computer at the top of this page, then restart your browser.' }));
+    if (cert.hosts === false) steps.appendChild(h('li', { text: 'Each name must point to this computer in your hosts file.' }));
+    steps.appendChild(h('li', { text: 'Your app reads the files directly. You do not need to download or install the certificate.' }));
+    steps.appendChild(h('li', { text: 'After you renew the certificate, restart your app. The paths stay the same.' }));
+    return h('details', { class: 'usage' }, h('summary', { text: 'How to use it' }), steps,
+      example('ASP.NET Core', 'appsettings.Development.json', JSON.stringify(kestrel, null, 2),
+        'Run "dotnet run --launch-profile https". Then open ' + host + ':PORT, where PORT is the https port in Properties/launchSettings.json.'),
+      example('React with Vite', 'vite.config.js or vite.config.ts', vite,
+        'Run "npm run dev". Then open ' + host + ':5173.'));
+  }
+
+  function devCard(cert, hosts, ca) {
     var card = h('article', { class: 'cert ' + cert.status },
       h('div', { class: 'cert-top' }, h('h2', { class: 'cert-emails', text: cert.names.join(', ') }),
         h('span', { class: 'cert-state', text: stateText(cert) })));
@@ -353,6 +401,7 @@
       }
     } }));
     card.appendChild(actions);
+    if (cert.status !== 'unreadable') card.appendChild(devUsage(cert, ca));
     var facts = h('dl', { class: 'facts' });
     fact(facts, 'Certificate', cert.cert_path, true);
     fact(facts, 'Private key', cert.key_path, true);
@@ -369,7 +418,9 @@
       renderCA(data.ca);
       var list = $('dev-list');
       list.textContent = '';
-      data.certificates.forEach(function (cert) { list.appendChild(devCard(cert, data.hosts)); });
+      data.certificates.forEach(function (cert) { list.appendChild(devCard(cert, data.hosts, data.ca)); });
+      $('dev-folder-form').hidden = !data.ca.can_move;
+      $('dev-folder-current').textContent = data.ca.dir;
       $('dev-hosts').hidden = !data.hosts.writable;
       $('dev-hosts-help').hidden = data.hosts.writable;
       if (data.hosts.error) showError($('dev-page-error'), data.hosts.error);
@@ -386,6 +437,48 @@
       passphrase: devForm.elements.passphrase.value,
       hosts: !$('dev-hosts').hidden && devForm.elements.hosts.checked
     }, $('dev-error')).then(function (cert) { if (cert) devForm.reset(); });
+  });
+
+  // ---- Development certificate folder ------------------------------------
+  var devFolder = $('dev-folder-form');
+  var devFolderStatus = $('dev-folder-done');
+  var devFolderBusy = false;
+
+  function devFolderRequest(path, body, progress, done) {
+    if (devFolderBusy) return;
+    var setBusy = function (busy) {
+      devFolderBusy = busy;
+      devFolder.elements.path.readOnly = busy;
+      devFolder.querySelectorAll('button').forEach(function (button) { button.setAttribute('aria-disabled', String(busy)); });
+    };
+    setBusy(true);
+    showError($('dev-folder-error'), '');
+    devFolderStatus.classList.remove('success');
+    devFolderStatus.textContent = progress;
+    request('POST', path, body).finally(function () { setBusy(false); }).then(done, function (error) {
+      devFolderStatus.textContent = '';
+      showError($('dev-folder-error'), error.message);
+    });
+  }
+
+  devFolder.addEventListener('submit', function (event) {
+    event.preventDefault();
+    var path = devFolder.elements.path.value.trim();
+    if (!path) return showError($('dev-folder-error'), 'Enter the full path of the new folder.');
+    devFolderRequest('/api/dev/folder', { path: path }, 'Moving the development certificates…', function (data) {
+      devFolder.elements.path.value = '';
+      devFolderStatus.classList.add('success');
+      devFolderStatus.textContent = 'Moved to ' + data.dir + '. Now change the paths in the settings of your apps; How to use it on each certificate shows the new ones.';
+      showError($('dev-folder-error'), data.problems.join('\n'));
+      loadDevelopment();
+    });
+  });
+
+  $('dev-folder-browse').addEventListener('click', function () {
+    devFolderRequest('/api/folder/browse', { development: true }, browsePrompt, function (data) {
+      devFolderStatus.textContent = data.path ? 'Folder selected. Choose "Move to this folder".' : 'No folder selected.';
+      if (data.path) devFolder.elements.path.value = data.path;
+    });
   });
 
   // ---- Jobs --------------------------------------------------------------
@@ -466,9 +559,11 @@
   }
 
   function copyText(text, button) {
+    var label = button.textContent;
+    button.disabled = true;  // until its label is back
     var done = function (copied) {
       button.textContent = copied ? 'Copied' : 'Not copied. Select the text above and copy it yourself';
-      setTimeout(function () { button.textContent = 'Copy response'; }, copied ? 2000 : 8000);
+      setTimeout(function () { button.textContent = label; button.disabled = false; }, copied ? 2000 : 8000);
     };
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(function () { done(true); },
@@ -680,6 +775,7 @@
   request('GET', '/api/state').then(function (state) {
     setFolder(state.config_dir);
     folderBrowse.hidden = !state.can_browse;
+    $('dev-folder-browse').hidden = !state.can_browse;
     $('folder-temporary').hidden = state.remembers_folder;
     $('version').textContent = 'Version ' + state.version;
     if (state.windows) {

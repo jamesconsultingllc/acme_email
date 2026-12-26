@@ -79,7 +79,7 @@ h2 { font-size: 1.35rem; margin: 0 0 0.5rem; }
 .folder-current { font-family: var(--mono); font-size: 0.95rem; overflow-wrap: anywhere; background: var(--paper); border: 1px solid var(--line); border-radius: 6px; padding: 0.7rem 0.9rem; max-width: 44rem; }
 .folder-pick { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin: 0.3rem 0 0.6rem; }
 .folder-pick input:not([type="checkbox"]):not([type="radio"]) { flex: 1 1 18rem; width: auto; margin: 0; font-family: var(--mono); font-size: 0.92rem; }
-.folder-done { font-weight: 600; margin: 0.5rem 0; }
+.folder-done { font-weight: 600; overflow-wrap: anywhere; margin: 0.5rem 0; }
 .folder-done.success { color: var(--good); }
 
 /* Main */
@@ -248,3 +248,12 @@ dialog::backdrop { background: rgba(21, 39, 60, 0.5); }
   .grid, .choices, .checks { grid-template-columns: 1fr; }
   main { padding-top: 1.5rem; }
 }
+
+.dev-folder { margin-top: 2.2rem; }
+.usage .steps { margin: 0.7rem 0; padding-left: 1.3rem; }
+.usage .steps li { margin: 0.25rem 0; }
+.example { margin: 0.9rem 0; }
+.example h3 { font-size: 0.9rem; margin: 0 0 0.4rem; }
+.example pre { background: #eef4fc; padding: 0.7rem 0.8rem; border-radius: 4px; margin: 0 0 0.5rem; font-family: var(--mono); font-size: 0.8rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.example p { margin: 0.4rem 0; }
+.example code { font-family: var(--mono); font-size: 0.85em; }
