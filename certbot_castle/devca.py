@@ -38,6 +38,10 @@ CA_YEARS = 10
 MAX_DAYS = 825
 RENEW_BEFORE_DAYS = 30
 LOCK_TIMEOUT = 30  # seconds to wait for another process using the same CA
+# In the default directory: names the directory in use, once the CA was moved.
+LOCATION_FILE = 'location'
+LOCK_FILE = '.lock'
+_CONTENTS = ('rootCA-key.pem', 'rootCA.pem', 'certs')
 
 _LABEL = re.compile(r'^(?!-)[a-z0-9_-]{1,63}(?<!-)$')
 _CERT_ID = re.compile(r'^[a-z0-9_][a-z0-9._-]*$')
@@ -53,6 +57,10 @@ _LINUX_BUNDLES = ['/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-b
 
 class DevCAError(Exception):
     """The operation cannot be done; the message is shown to the user."""
+
+
+class MissingFolderError(DevCAError):
+    """The CA was moved to a folder that is not there now."""
 
 
 def default_dir():
@@ -90,6 +98,69 @@ def _write(path, data, mode=0o600):
         raise
 
 
+def _create_private(path):
+    """Create a directory that only this user, and administrators, can open."""
+    if os.name != 'nt':
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        os.chmod(path, 0o700)
+        return
+    os.makedirs(path, exist_ok=True)
+    # Not mode 0o700: that grants access to the owner, which is the Administrators group
+    # when the interface runs elevated. The user's own programs could not read the keys.
+    import ntsecuritycon  # with pywin32, which certbot needs on Windows
+    import pywintypes
+    import win32api
+    import win32security
+    try:
+        token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32security.TOKEN_QUERY)
+        user = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+        system, admins = (win32security.ConvertStringSidToSid(sid)
+                          for sid in ('S-1-5-18', 'S-1-5-32-544'))
+        dacl = win32security.ACL()
+        for sid in (user, system, admins):
+            dacl.AddAccessAllowedAceEx(
+                win32security.ACL_REVISION,
+                win32security.OBJECT_INHERIT_ACE | win32security.CONTAINER_INHERIT_ACE,
+                ntsecuritycon.FILE_ALL_ACCESS, sid)
+        win32security.SetNamedSecurityInfo(
+            path, win32security.SE_FILE_OBJECT,
+            win32security.DACL_SECURITY_INFORMATION | win32security.PROTECTED_DACL_SECURITY_INFORMATION,
+            None, None, dacl, None)
+    except pywintypes.error as e:
+        raise DevCAError('Could not make %s private: %s' % (path, e))
+
+
+def _copy(source, target):
+    """Copy a file or directory and check the result."""
+    if not os.path.isdir(source):
+        shutil.copy2(source, target)
+        if _read(source) != _read(target):
+            raise OSError('%s was not copied correctly.' % source)
+        return
+    shutil.copytree(source, target)
+    for folder, _, files in os.walk(source):
+        for name in files:
+            path = os.path.join(folder, name)
+            if _read(path) != _read(os.path.join(target, os.path.relpath(path, source))):
+                raise OSError('%s was not copied correctly.' % path)
+
+
+def _remove(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    else:
+        os.remove(path)
+
+
+def _same_path(a, b):
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def _is_inside(path, folder):
+    path, folder = (os.path.normcase(os.path.realpath(p)) for p in (path, folder))
+    return path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
 def try_lock(f):
     """Lock an open file without waiting. The system releases it if the process dies."""
     try:
@@ -103,6 +174,50 @@ def try_lock(f):
     except OSError:
         return False
     return True
+
+
+def _lock_dir(directory, deadline, create=True):
+    """Lock a CA directory. Closing the returned file unlocks it.
+
+    A directory that does not exist is created, or None is returned.
+    """
+    path = os.path.join(directory, LOCK_FILE)
+    while True:
+        if not os.path.isdir(directory):
+            if not create:
+                return None
+            _create_private(directory)
+        f = None
+        try:
+            f = open(path, 'a+b')
+            # A lock on a file that a move has deleted meanwhile would protect nothing.
+            if try_lock(f) and os.path.samestat(os.fstat(f.fileno()), os.stat(path)):
+                return f
+        except FileNotFoundError:
+            pass
+        except BaseException:
+            if f:
+                f.close()
+            raise
+        if f:
+            f.close()
+        if time.monotonic() >= deadline:
+            raise DevCAError('Another program is using the development CA in %s. '
+                             'Try again when it has finished.' % directory)
+        time.sleep(0.05)
+
+
+def _discard(directory, locked):
+    """Remove a CA directory that holds nothing but its lock file.
+
+    locked: whether the caller holds the lock. Without it, the file could be the
+    lock of another program by now. Windows refuses to delete it in that case, and
+    also while the caller has it open, so there this is called again afterwards.
+    """
+    with contextlib.suppress(OSError):
+        if (locked or os.name == 'nt') and os.listdir(directory) == [LOCK_FILE]:
+            os.remove(os.path.join(directory, LOCK_FILE))
+        os.rmdir(directory)
 
 
 def _read(path):
@@ -176,13 +291,63 @@ def _cert_names(cert):
 
 class DevCA:
     def __init__(self, directory=None):
-        self.dir = os.path.abspath(directory or default_dir())
+        # Without a directory, every program uses the one that the CA was last moved to.
+        self.home = None if directory else os.path.abspath(default_dir())
+        self._lock = threading.RLock()
+        self._held = False
+        self._use(os.path.abspath(directory) if directory else self.home)
+        try:
+            self._follow()
+        except DevCAError:
+            pass  # reported when the CA is used
+
+    def _use(self, directory):
+        self.dir = directory
         self.root_path = os.path.join(self.dir, 'rootCA.pem')
         self.root_key_path = os.path.join(self.dir, 'rootCA-key.pem')
         self.certs_dir = os.path.join(self.dir, 'certs')
-        self.lock_path = os.path.join(self.dir, '.lock')
-        self._lock = threading.RLock()
-        self._held = False
+        self.lock_path = os.path.join(self.dir, LOCK_FILE)
+
+    def _located(self):
+        """The directory in use now, which another program may have changed."""
+        if self.home is None:
+            return self.dir
+        path = os.path.join(self.home, LOCATION_FILE)
+        try:
+            located = _read(path).decode('utf-8').strip()
+        except FileNotFoundError:
+            return self.home
+        except (OSError, ValueError) as e:
+            raise DevCAError('Could not read %s: %s' % (path, e))
+        if not os.path.isabs(located):
+            raise DevCAError('%s does not name a folder.' % path)
+        return located
+
+    def refresh(self):
+        """Follow a move before reading, without waiting for a change in progress.
+
+        Another thread that is changing the CA must keep the folder it has locked.
+        """
+        if self._lock.acquire(blocking=False):
+            try:
+                if not self._held:
+                    self._follow()
+            finally:
+                self._lock.release()
+
+    def _follow(self):
+        """Call with self._lock held."""
+        located = self._located()
+        if located != self.dir:
+            self._use(located)
+        # Every move takes a CA along. The folder alone proves nothing: the place where
+        # a drive was mounted can stay behind, empty.
+        if self.home not in (None, located) and not self.exists():
+            # Never replaced silently: this computer trusts the CA that was there.
+            raise MissingFolderError(
+                'The development CA was moved to %s, but it cannot be found there now. Connect the '
+                'drive it is on. If it is gone, delete %s to start with a new CA.'
+                % (located, os.path.join(self.home, LOCATION_FILE)))
 
     @contextlib.contextmanager
     def exclusive(self):
@@ -194,19 +359,130 @@ class DevCA:
             if self._held:
                 yield
                 return
-            os.makedirs(self.dir, mode=0o700, exist_ok=True)
-            with open(self.lock_path, 'a+b') as f:
-                deadline = time.monotonic() + LOCK_TIMEOUT
-                while not try_lock(f):
-                    if time.monotonic() >= deadline:
-                        raise DevCAError('Another program is using the development CA in %s. '
-                                         'Try again when it has finished.' % self.dir)
-                    time.sleep(0.05)
+            with self._locked_file():
                 self._held = True
                 try:
                     yield  # closing the file releases the lock
                 finally:
                     self._held = False
+
+    @contextlib.contextmanager
+    def pinned(self):
+        """Yield the folder of the CA, which stays there during the block."""
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(self._lock)
+            # A folder that is missing cannot be moved, so it needs no lock.
+            with contextlib.suppress(MissingFolderError):
+                stack.enter_context(self.exclusive())
+            yield self.dir
+
+    def _locked_file(self):
+        deadline = time.monotonic() + LOCK_TIMEOUT
+        while True:
+            self._follow()
+            # A folder that the CA was moved to is not created again: if it has gone
+            # since the line above, a new CA would replace the one that was there.
+            f = _lock_dir(self.dir, deadline, create=self.home in (None, self.dir))
+            if f is None:
+                continue
+            locked = self.dir
+            try:
+                self._follow()
+                if self.dir == locked:
+                    return f
+            except BaseException:
+                f.close()
+                raise
+            f.close()  # it was moved while this waited
+
+    # -- location ------------------------------------------------------
+    def move(self, target):
+        """Move the CA and its certificates to a new or empty folder.
+
+        Every program that uses the default CA finds it there from then on.
+        Returns a message when the old copy could not be deleted.
+        """
+        if self.home is None:
+            raise DevCAError('The folder was chosen with --ca-dir, so it cannot be changed here.')
+        target = self.home if _same_path(target, self.home) else os.path.abspath(target)
+        with self._lock:
+            if self._held:
+                # The caller would go on with only the old folder locked.
+                raise RuntimeError('move() cannot be called inside exclusive().')
+            return self._move(target)
+
+    def _move(self, target):
+        """Call with self._lock held."""
+        with self.exclusive():
+            old = self.dir
+            if _same_path(target, old):
+                raise DevCAError('The development certificates are already in %s.' % old)
+            if _is_inside(target, old) or _is_inside(old, target):
+                raise DevCAError('Choose a folder that is neither inside %s nor contains it.' % old)
+            self._check_empty(target)
+            self._ensure_root()  # see _follow()
+            existed = os.path.isdir(target)
+            try:
+                # Locked until the move is done or undone, so that no other program can
+                # create a CA there meanwhile, and only files made here are removed.
+                with _lock_dir(target, time.monotonic() + LOCK_TIMEOUT):
+                    try:
+                        self._check_empty(target)
+                        _create_private(target)
+                        left = self._move_contents(old, target)
+                    except BaseException:
+                        if not existed:
+                            _discard(target, locked=True)
+                        raise
+                    self._use(target)
+            except (OSError, DevCAError) as e:
+                if not existed:
+                    _discard(target, locked=False)
+                if isinstance(e, DevCAError):
+                    raise
+                raise DevCAError('Could not move the development certificates to %s: %s' % (target, e))
+            if old != self.home:
+                _discard(old, locked=True)
+        if old != self.home:
+            _discard(old, locked=False)
+        if left:
+            return ('The development certificates were moved, but the old copy in %s could not be '
+                    'deleted completely. Delete these yourself: %s.' % (old, ', '.join(left)))
+        return None
+
+    def _check_empty(self, target):
+        taken = os.listdir(target) if os.path.isdir(target) else []
+        if target == self.home:  # the location file stays there
+            taken = [name for name in taken if name in _CONTENTS]
+        if any(name != LOCK_FILE for name in taken):
+            raise DevCAError('%s is not empty. Choose another folder.' % target)
+
+    def _move_contents(self, old, target):
+        """Call with both folders locked. Returns the names that are still in the old one."""
+        location = os.path.join(self.home, LOCATION_FILE)
+        names = [name for name in _CONTENTS if os.path.lexists(os.path.join(old, name))]
+        copied = []
+        try:
+            for name in names:
+                copied.append(os.path.join(target, name))
+                _copy(os.path.join(old, name), copied[-1])
+            if target == self.home:
+                os.remove(location)
+            else:
+                os.makedirs(self.home, exist_ok=True)
+                _write(location, target.encode('utf-8'))
+        except BaseException:
+            for path in copied:
+                with contextlib.suppress(OSError):
+                    _remove(path)
+            raise
+        left = []
+        for name in names:
+            try:
+                _remove(os.path.join(old, name))
+            except OSError:
+                left.append(name)
+        return left
 
     # -- root ----------------------------------------------------------
     def exists(self):
@@ -330,7 +606,8 @@ class DevCA:
                 .sign(root_key, hashes.SHA256()))
 
             cert_id = self._pick_id(names)
-            os.makedirs(self._path(cert_id), mode=0o700, exist_ok=True)
+            # On Windows it takes the permissions of the CA folder; see _create_private.
+            os.makedirs(self._path(cert_id), mode=0o777 if os.name == 'nt' else 0o700, exist_ok=True)
             algorithm = (serialization.BestAvailableEncryption(passphrase.encode('utf-8'))
                          if passphrase else serialization.NoEncryption())
             pfx = pkcs12.serialize_key_and_certificates(
@@ -399,15 +676,14 @@ class DevCA:
                     dict(self._info(cert_id), names=entry['names'])).encode('utf-8'), 0o644)
 
     def list(self):
+        self.refresh()
         entries = [self.get(cert_id) for cert_id in self._ids()]
         return sorted(entries, key=lambda e: e.get('not_after') or '')
 
     def delete(self, cert_id):
-        path = self._path(cert_id)
-        if not os.path.isdir(path):
-            raise DevCAError('No such certificate.')
         with self.exclusive():
-            if not os.path.isdir(path):  # deleted while waiting
+            path = self._path(cert_id)
+            if not os.path.isdir(path):
                 raise DevCAError('No such certificate.')
             shutil.rmtree(path)
 
@@ -514,8 +790,10 @@ class DevCA:
         return problems
 
     def state(self):
+        self.refresh()
         root = self.root()
         return dict(exists=root is not None, trusted=self.is_trusted(), dir=self.dir,
+                    can_move=self.home is not None,
                     root_path=self.root_path,
                     root_not_after=_utc(root, 'not_valid_after').isoformat() if root else None,
                     root_fingerprint=root.fingerprint(hashes.SHA256()).hex() if root else None)

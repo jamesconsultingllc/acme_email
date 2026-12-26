@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from certbot_castle import __version__
-from certbot_castle.devca import DevCA, DevCAError, parse_names
+from certbot_castle.devca import DevCA, DevCAError, default_dir, parse_names
 from certbot_castle.gui import certs, folders, instance
 from certbot_castle.gui.instance import COOKIE, KEY_HEADER, LAUNCHER_HEADER
 from certbot_castle.gui.jobs import JobError, JobManager, build_job
@@ -140,15 +140,17 @@ class App:
         parts = [unquote(p) for p in path.split('/')[1:]]
         if parts == ['api', 'dev', 'root']:
             # Only the certificate; the root key is never served.
-            if not self.devca.exists():
-                raise NotFound('There is no development CA yet.')
-            return _read_file(self.devca.root_path), 'rootCA.crt', 'application/x-x509-ca-cert'
+            with self.devca.exclusive():  # finds a CA that was moved, and keeps it there
+                if not self.devca.exists():
+                    raise NotFound('There is no development CA yet.')
+                return _read_file(self.devca.root_path), 'rootCA.crt', 'application/x-x509-ca-cert'
         if len(parts) == 4 and parts[:2] == ['api', 'dev'] and parts[3] == 'pfx':
-            try:
-                cert = self.devca.get(parts[2])
-            except DevCAError as e:
-                raise NotFound(str(e))
-            return _read_file(cert['pfx_path']), '%s.pfx' % cert['id'], 'application/x-pkcs12'
+            with self.devca.exclusive():
+                try:
+                    cert = self.devca.get(parts[2])
+                except DevCAError as e:
+                    raise NotFound(str(e))
+                return _read_file(cert['pfx_path']), '%s.pfx' % cert['id'], 'application/x-pkcs12'
         if len(parts) == 4 and parts[:2] == ['api', 'certificates'] and parts[3] in ('pfx', 'cer'):
             name = parts[2]
             # Only names of known lineages are accepted, never a raw path.
@@ -185,6 +187,26 @@ class App:
                     can_browse=folders.browse_command(self.config_dir) is not None,
                     remembers_folder=bool(self.folder_setting),
                     job=current.summary() if current else None)
+
+    def move_development(self, path):
+        """Move the development CA and its certificates to the folder the user asked for."""
+        with self.folder_lock:
+            self.devca.refresh()  # another copy may have moved it
+
+            def check(folder):
+                return folders.check_new_folder(folder, self.devca.dir, self.protected,
+                                                'folder for development certificates')
+            try:
+                new = check(path)
+                # A folder used for something else gets a private one inside it.
+                name = os.path.basename(default_dir())
+                if new == os.path.realpath(self.config_dir) or (
+                        os.path.basename(new) != name and os.path.isdir(new) and os.listdir(new)):
+                    new = check(os.path.join(new, name))  # it could be a link to somewhere else
+                problem = self.devca.move(new)
+            except OSError as e:
+                raise JobError('Could not use that folder: %s' % e)
+        return dict(dir=self.devca.dir, problems=[problem] if problem else [])
 
     def development(self):
         """The development CA, its certificates and whether their names point here."""
@@ -256,8 +278,9 @@ class App:
         """Switch to another certificate folder, copying the current data there if asked."""
         if not isinstance(copy, bool):
             raise JobError('Malformed request.')
-        with self.folder_lock:
-            new = folders.check_new_folder(path, self.config_dir, self.protected)
+        with self.folder_lock, self.devca.pinned() as devca_dir:
+            new = folders.check_new_folder(path, self.config_dir, self.protected + [
+                (devca_dir, 'Choose a folder outside the one for development certificates.')])
             self.jobs.while_idle(lambda: self._switch_folder(new, copy))
         return dict(config_dir=new, copied=copy)
 
@@ -441,7 +464,10 @@ def _make_handler(app):
                 return self._json(dict(certificates=certs.list_certificates(app.config_dir)))
 
             if path == '/api/dev':
-                return self._json(app.development())
+                try:
+                    return self._json(app.development())
+                except (DevCAError, OSError) as e:  # such as a folder on a missing drive
+                    return self._error(400, str(e))
 
             parts = [unquote(p) for p in path.split('/')[1:]]
             if len(parts) == 3 and parts[:2] == ['api', 'jobs']:
@@ -470,6 +496,8 @@ def _make_handler(app):
                 if not isinstance(payload.get('add'), bool):
                     raise JobError('Malformed request.')
                 return self._json(app.set_hosts(str(payload.get('id')), payload['add']))
+            if action == 'folder':
+                return self._json(app.move_development(payload.get('path')))
             if action in ('trust', 'untrust'):
                 commands, problems = app.devca.set_trust(action == 'trust', interactive=False)
                 return self._json(dict(problems=problems, commands=[
@@ -519,6 +547,8 @@ def _make_handler(app):
                 if parts == ['api', 'folder']:
                     return self._json(app.change_folder(payload.get('path'), payload.get('copy')))
                 if parts == ['api', 'folder', 'browse']:
+                    if payload.get('development') is True:
+                        return self._json(dict(path=folders.browse(app.devca.dir, folders.DEV_PROMPT)))
                     return self._json(dict(path=folders.browse(app.config_dir)))
                 if parts == ['api', 'jobs']:
                     return self._json(app.start_job(payload).summary(), 201)

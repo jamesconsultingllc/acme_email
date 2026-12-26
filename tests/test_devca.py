@@ -182,5 +182,237 @@ class DevCATest(unittest.TestCase):
             self.assertEqual(self.ca.trust_commands()[0][:2], ['security', 'add-trusted-cert'])
 
 
+class MoveTest(unittest.TestCase):
+    def setUp(self):
+        self.base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.home = os.path.join(self.base, 'home')
+        self.new = os.path.join(self.base, 'new', 'devca')
+        patch = mock.patch.object(devca, 'default_dir', return_value=self.home)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_move_and_back(self):
+        ca, other = DevCA(), DevCA()
+        cert = ca.issue(['localhost'])
+        fingerprint = ca.state()['root_fingerprint']
+        self.assertIsNone(ca.move(self.new))
+        for each in (ca, other, DevCA()):
+            state = each.state()
+            self.assertEqual((state['dir'], state['root_fingerprint']), (self.new, fingerprint))
+            self.assertEqual([c['fingerprint'] for c in each.list()], [cert['fingerprint']])
+        self.assertTrue(ca.list()[0]['key_path'].startswith(self.new))
+        self.assertFalse(os.path.exists(os.path.join(self.home, 'rootCA-key.pem')))
+        self.assertFalse(os.path.exists(os.path.join(self.home, 'certs')))
+        if os.name != 'nt':
+            self.assertEqual(stat.S_IMODE(os.stat(self.new).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.stat(ca.root_key_path).st_mode), 0o600)
+        ca.move(self.home)
+        self.assertEqual(DevCA().state()['root_fingerprint'], fingerprint)
+        self.assertEqual(other.issue(['two.test'])['dir'], os.path.join(self.home, 'certs', 'two.test'))
+        self.assertFalse(os.path.exists(self.new))
+
+    def test_move_while_another_waits(self):
+        ca, other = DevCA(), DevCA()
+        ca.ensure_root()
+        real_copy, real_open, issued, ready = devca._copy, devca._lock_dir, [], threading.Event()
+        locked = []
+
+        def lock(directory, *args, **kwargs):
+            ready.set()
+            f = real_open(directory, *args, **kwargs)
+            locked.append(directory)
+            return f
+
+        def issue():
+            issued.append(other.issue(['late.test']))
+        thread = threading.Thread(target=issue)
+
+        def copy(source, target):
+            if not thread.ident:
+                ready.clear()
+                thread.start()
+                self.assertTrue(ready.wait(10))
+            real_copy(source, target)
+        with mock.patch.object(devca, '_lock_dir', lock), mock.patch.object(devca, '_copy', copy):
+            ca.move(self.new)
+            other.list()  # must not redirect the waiting thread to a folder it has not locked
+            thread.join(20)
+        self.assertEqual(locked[-1], self.new)
+        self.assertTrue(issued[0]['dir'].startswith(self.new))
+        self.assertEqual(other.root(), ca.root())
+        self.assertFalse(os.path.exists(os.path.join(self.home, 'rootCA.pem')))
+
+    def test_reading_does_not_redirect_a_change(self):
+        ca, other = DevCA(), DevCA()
+        ca.ensure_root()
+        ca.move(self.new)
+        with other._lock:  # as a thread that waits for the folder does
+            thread = threading.Thread(target=other.list)
+            thread.start()
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(other.dir, self.home)
+        self.assertEqual(other.state()['dir'], self.new)
+
+    def test_overlapping_folders_are_refused(self):
+        ca, other = DevCA(), DevCA()
+        ca.ensure_root()
+        ca.move(self.new)
+        for target in (os.path.join(self.new, 'certs', 'x'), os.path.dirname(self.new)):
+            with self.assertRaisesRegex(DevCAError, 'neither inside'):
+                other.move(target)
+        self.assertTrue(DevCA().exists())
+
+    def test_pinned(self):
+        ca, other = DevCA(), DevCA()
+        ca.ensure_root()
+        ca.move(self.new)
+        with other.pinned() as folder:
+            self.assertEqual(folder, self.new)
+            with mock.patch.object(devca, 'LOCK_TIMEOUT', 0.1), self.assertRaises(DevCAError):
+                ca.move(self.home)
+        shutil.rmtree(self.new)
+        with other.pinned() as folder:  # a missing drive does not get in the way
+            self.assertEqual(folder, self.new)
+
+    def test_no_move_inside_exclusive(self):
+        ca = DevCA()
+        with ca.exclusive(), self.assertRaises(RuntimeError):
+            ca.move(self.new)
+
+    def test_failed_move_changes_nothing(self):
+        ca = DevCA()
+        ca.issue(['localhost'])
+        with mock.patch.object(devca, '_write', side_effect=OSError('disk full')):
+            with self.assertRaisesRegex(DevCAError, 'disk full'):
+                ca.move(self.new)
+        self.assertFalse(os.path.exists(self.new))
+        self.assertEqual(ca.state()['dir'], self.home)
+        self.assertEqual(len(DevCA().list()), 1)
+
+    def test_refused(self):
+        ca = DevCA()
+        ca.ensure_root()
+        os.makedirs(self.new)
+        with open(os.path.join(self.new, 'mine'), 'w'):
+            pass
+        with self.assertRaisesRegex(DevCAError, 'not empty'):
+            ca.move(self.new)
+        self.assertEqual(os.listdir(self.new), ['mine'])
+        with self.assertRaisesRegex(DevCAError, 'already'):
+            ca.move(self.home)
+        with self.assertRaisesRegex(DevCAError, '--ca-dir'):
+            DevCA(self.home).move(self.base + '/x')
+
+    def test_missing_folder_is_not_replaced(self):
+        ca = DevCA()
+        ca.ensure_root()
+        ca.move(self.new)
+        shutil.rmtree(self.new)  # such as a drive that is not connected
+        for call in (ca.state, ca.list, ca.ensure_root, DevCA().ensure_root):
+            with self.assertRaisesRegex(DevCAError, 'cannot be found'):
+                call()
+        self.assertFalse(os.path.exists(self.new))
+
+    def test_target_is_locked_during_the_move(self):
+        ca = DevCA()
+        ca.ensure_root()
+        real, tried = devca._copy, []
+
+        def copy(source, target):
+            with mock.patch.object(devca, 'LOCK_TIMEOUT', 0.1):
+                try:
+                    DevCA(self.new).ensure_root()
+                except DevCAError as e:
+                    tried.append(str(e))
+            real(source, target)
+        with mock.patch.object(devca, '_copy', copy):
+            ca.move(self.new)
+        self.assertEqual(len(tried), 2)
+        self.assertEqual(DevCA(self.new).root(), ca.root())
+
+    def test_target_taken_just_before_the_lock(self):
+        ca = DevCA()
+        ca.ensure_root()
+        real = devca._lock_dir
+
+        def lock(directory, *args, **kwargs):
+            if directory == self.new and not os.path.exists(self.new):
+                os.makedirs(os.path.join(self.new, 'certs'))
+            return real(directory, *args, **kwargs)
+        with mock.patch.object(devca, '_lock_dir', lock), self.assertRaisesRegex(DevCAError, 'not empty'):
+            ca.move(self.new)
+        self.assertTrue(os.path.isdir(os.path.join(self.new, 'certs')))
+        self.assertTrue(DevCA().exists())
+
+    def test_delete_after_another_instance_moved_it(self):
+        ca, other = DevCA(), DevCA()
+        cert_id = ca.issue(['localhost'])['id']
+        ca.move(self.new)
+        other.delete(cert_id)
+        self.assertEqual(ca.list(), [])
+
+    def test_empty_mount_point_gets_no_new_ca(self):
+        DevCA().move(self.new)  # even before the first use
+        ca = DevCA()
+        self.assertTrue(ca.state()['exists'])
+        real = devca._lock_dir
+
+        def empty():
+            for name in os.listdir(self.new):
+                devca._remove(os.path.join(self.new, name))
+
+        def lock(*args, **kwargs):  # unmounted just before the lock
+            empty()
+            return real(*args, **kwargs)
+        with mock.patch.object(devca, '_lock_dir', lock), self.assertRaisesRegex(DevCAError, 'cannot be found'):
+            ca.ensure_root()
+        empty()
+        for call in (ca.ensure_root, DevCA().ensure_root, ca.state):
+            with self.assertRaisesRegex(DevCAError, 'cannot be found'):
+                call()
+        self.assertEqual(os.listdir(self.new), [])
+
+    def test_folder_that_goes_missing_before_the_lock(self):
+        ca = DevCA()
+        ca.ensure_root()
+        ca.move(self.new)
+        real = devca._lock_dir
+
+        def lock(*args, **kwargs):
+            shutil.rmtree(self.new, ignore_errors=True)
+            return real(*args, **kwargs)
+        with mock.patch.object(devca, '_lock_dir', lock), self.assertRaisesRegex(DevCAError, 'cannot be found'):
+            ca.ensure_root()
+        self.assertFalse(os.path.exists(self.new))
+
+    def test_cleanup_keeps_the_lock_of_another_program(self):
+        ca = DevCA()
+        ca.ensure_root()
+        ca.move(self.new)
+        real, calls, held = devca._discard, [], []
+
+        def discard(directory, *args, **kwargs):
+            calls.append(directory)
+            if len(calls) == 2:  # after the move released the folder, another one starts
+                held.append(devca._lock_dir(directory, 0))
+            real(directory, *args, **kwargs)
+        with mock.patch.object(devca, '_discard', discard):
+            ca.move(os.path.join(self.base, 'third'))
+        self.assertEqual(calls, [self.new, self.new])
+        self.addCleanup(held[0].close)
+        self.assertTrue(os.path.exists(os.path.join(self.new, '.lock')))
+        with self.assertRaisesRegex(DevCAError, 'Another program'):
+            devca._lock_dir(self.new, 0)
+
+    def test_leftovers_are_reported(self):
+        ca = DevCA()
+        ca.issue(['localhost'])
+        with mock.patch.object(devca, '_remove', side_effect=OSError('in use')):
+            self.assertIn('rootCA-key.pem', ca.move(self.new))
+        self.assertEqual(ca.state()['dir'], self.new)
+
+
 if __name__ == '__main__':
     unittest.main()

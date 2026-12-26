@@ -119,7 +119,7 @@ python3 devcert.py list
 
 Each certificate comes as `fullchain.pem` and `key.pem`, and as `cert.pfx`. Running `create` again with the same names, in any order, renews it in place. `untrust` removes the CA from the trust store. The same functions are under *Local development* in the graphical interface, which also adds `localhost` and `127.0.0.1` unless you untick that; `devcert.py` uses exactly the names you give.
 
-For ASP.NET Core, point Kestrel at the files:
+On the page, **How to use it** on each certificate shows examples for ASP.NET Core and for React with Vite, with its own paths. For ASP.NET Core, point Kestrel at the files:
 
 ```json
 {
@@ -132,7 +132,7 @@ For ASP.NET Core, point Kestrel at the files:
 ```
 
 Notes:
-- **Keep `rootCA-key.pem` private.** Whoever has it can impersonate any site to a computer that trusts the CA. It is stored in a per-user directory (`~/.local/share/acme-email-devca`, `~/Library/Application Support/acme-email-devca` or `%LOCALAPPDATA%\acme-email-devca`), not in the project.
+- **Keep `rootCA-key.pem` private.** Whoever has it can impersonate any site to a computer that trusts the CA. It is stored in a per-user directory (`~/.local/share/acme-email-devca`, `~/Library/Application Support/acme-email-devca` or `%LOCALAPPDATA%\acme-email-devca`), not in the project. To keep it elsewhere, use **Development certificate folder** under *Local development*: it moves the CA and its certificates, and `devcert.py` finds them there too, through a file named `location` in the per-user directory. Then change the paths in your apps.
 - Names other than `localhost` need an entry in the hosts file or a DNS record pointing to your computer. On Windows, tick **Point these names to this computer** in the graphical interface to add them to the hosts file (`127.0.0.1` and `::1`), or use the button on an existing certificate. While they are there, your computer cannot reach a live site with the same name. Only lines between `# ACME Email start` and `# ACME Email end` are changed, and the previous version is kept as `hosts.acme-email.bak` in the same folder, next to an empty `hosts.acme-email.lock`. Deleting the certificate removes its names; uninstalling the program does not, so delete the certificates or use **Remove from hosts file** first. Wildcards cannot be added.
 - On Linux, `trust` uses `sudo`. Chrome and Firefox keep their own list there, which is updated if `certutil` (package `libnss3-tools` or `nss-tools`) is installed.
 - To use a certificate from a phone, container or WSL, install `rootCA.pem` there as well.

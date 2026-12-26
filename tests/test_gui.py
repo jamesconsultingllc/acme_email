@@ -414,6 +414,64 @@ class GuiTest(unittest.TestCase):
         self.assertIn('outside your certificates', json.loads(data)['error'])
         self.assertFalse(os.path.exists(new))
 
+    def test_move_development_folder(self):
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base, True)
+        home = os.path.join(base, 'acme-email-devca')
+        self.assertFalse(json.loads(self.call('GET', '/api/dev')[1])['ca']['can_move'])  # --ca-dir
+        self.assertEqual(self.call('POST', '/api/dev/folder', dict(path=self.dir + '/x'))[0].status, 400)
+        with mock.patch('certbot_castle.devca.default_dir', return_value=home):
+            self.app.devca = DevCA()
+            cert = json.loads(self.call('POST', '/api/dev/create', dict(names=['localhost']))[1])
+            before = json.loads(self.call('GET', '/api/dev')[1])
+            for path in ('', 'relative', None, home):
+                self.assertEqual(self.call('POST', '/api/dev/folder', dict(path=path))[0].status, 400)
+            # The certificate folder itself holds other files, so the CA gets a folder inside it.
+            response, data = self.call('POST', '/api/dev/folder', dict(path=self.app.config_dir))
+            self.assertEqual(response.status, 200, data)
+            new = os.path.join(os.path.realpath(self.app.config_dir), 'acme-email-devca')
+            self.assertEqual(json.loads(data), dict(dir=new, problems=[]))
+            after = json.loads(self.call('GET', '/api/dev')[1])
+            self.assertEqual(after['ca']['dir'], new)
+            self.assertEqual(after['ca']['root_fingerprint'], before['ca']['root_fingerprint'])
+            self.assertEqual(after['certificates'][0]['fingerprint'], cert['fingerprint'])
+            self.assertEqual(self.download('/api/dev/localhost/pfx')[0].status, 200)
+            # Another running copy moves it: downloads still work without a reload.
+            DevCA().move(os.path.join(base, 'moved'))
+            self.assertEqual(self.download('/api/dev/root')[0].status, 200)
+            DevCA().move(os.path.join(base, 'again'))
+            self.assertEqual(self.download('/api/dev/localhost/pfx')[0].status, 200)
+            # So are the checks of either folder, here before anything refreshed the location.
+            DevCA().move(os.path.join(base, 'third'))
+            response, data = self.call('POST', '/api/folder', dict(path=base + '/third/x', copy=False))
+            self.assertEqual(response.status, 400)
+            self.assertIn('development certificates', json.loads(data)['error'])
+            DevCA().move(os.path.join(base, 'again'))
+            response, data = self.call('POST', '/api/dev/folder', dict(path=base + '/again/certs/x'))
+            self.assertEqual(response.status, 400)
+            self.assertIn('neither inside', json.loads(data)['error'])
+            # A link must not lead the key into a protected folder.
+            chosen, program = os.path.join(base, 'chosen'), os.path.join(base, 'program')
+            os.makedirs(chosen)
+            os.makedirs(os.path.join(program, 'empty'))
+            with open(os.path.join(chosen, 'file'), 'w'):
+                pass
+            self.app.protected.append((program, 'Protected.'))
+            if os.name != 'nt':
+                os.symlink(os.path.join(program, 'empty'), os.path.join(chosen, 'acme-email-devca'))
+                response, data = self.call('POST', '/api/dev/folder', dict(path=chosen))
+                self.assertEqual((response.status, json.loads(data)['error']), (400, 'Protected.'))
+                self.assertEqual(os.listdir(os.path.join(program, 'empty')), [])
+            os.makedirs(os.path.join(base, 'unreadable'))
+            with mock.patch('os.listdir', side_effect=PermissionError('no access')):
+                response, data = self.call('POST', '/api/dev/folder', dict(path=base + '/unreadable'))
+            self.assertEqual(response.status, 400)
+            self.assertIn('no access', json.loads(data)['error'])
+            shutil.rmtree(os.path.join(base, 'again'))  # such as a drive that is not connected
+            response, data = self.call('GET', '/api/dev')
+            self.assertEqual(response.status, 400)
+            self.assertIn('cannot be found', json.loads(data)['error'])
+
     def test_change_folder_validation(self):
         a_file = os.path.join(self.dir, 'file.txt')
         with open(a_file, 'w', encoding='utf-8') as f:

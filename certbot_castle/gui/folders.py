@@ -22,6 +22,7 @@ DATA_ENTRIES = ('accounts', 'archive', 'csr', 'keys', 'live', 'renewal', 'renewa
                 'gui-revoked.json')
 MAX_PATH = 1024
 PROMPT = 'Choose the folder for your S/MIME certificates and private keys'
+DEV_PROMPT = 'Choose the folder for your development certificates and their CA'
 
 _browse_lock = threading.Lock()
 
@@ -48,7 +49,7 @@ def has_data(folder):
     return any(os.path.lexists(os.path.join(folder, name)) for name in DATA_ENTRIES)
 
 
-def check_new_folder(raw, current, protected):
+def check_new_folder(raw, current, protected, what='certificate folder'):
     """The absolute path of the folder the user asked for, or JobError explaining why not.
 
     protected: (folder, reason) pairs that the new folder must stay out of.
@@ -67,7 +68,7 @@ def check_new_folder(raw, current, protected):
         raise JobError('%s is a file, not a folder.' % path)
     current = os.path.realpath(current)
     if _norm(path) == _norm(current):
-        raise JobError('That is already the certificate folder.')
+        raise JobError('That is already the %s.' % what)
     if is_inside(path, current) or is_inside(current, path):
         raise JobError('Choose a folder that is neither inside the current one nor contains it.')
     for folder, reason in protected:
@@ -299,7 +300,7 @@ def _rebase_section(section, moves):
     return changed
 
 
-def browse_command(start):
+def browse_command(start, prompt=PROMPT):
     """The command that shows a folder dialog on this desktop, or None."""
     if sys.platform.startswith('win'):
         # A hidden tray process has no foreground window. Show a transparent
@@ -317,25 +318,25 @@ def browse_command(start):
             'TopMost = $true; ShowInTaskbar = $true; Opacity = 0};'
             'try { $o.Show(); $o.Activate();'
             'if ($d.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) { $d.SelectedPath }'
-            '} finally { $d.Dispose(); $o.Dispose() }' % PROMPT)
+            '} finally { $d.Dispose(); $o.Dispose() }' % prompt)
         return ['powershell.exe', '-NoProfile', '-NonInteractive', '-STA', '-Command', script]
     if sys.platform == 'darwin':
         return ['osascript', '-e', 'on run argv',
                 '-e', 'POSIX path of (choose folder with prompt (item 1 of argv) '
                       'default location (path to home folder))',
-                '-e', 'end run', PROMPT]
+                '-e', 'end run', prompt]
     if os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'):
         if shutil.which('zenity'):
-            return ['zenity', '--file-selection', '--directory', '--title=' + PROMPT,
+            return ['zenity', '--file-selection', '--directory', '--title=' + prompt,
                     '--filename=' + os.path.join(start, '')]
         if shutil.which('kdialog'):
-            return ['kdialog', '--title', PROMPT, '--getexistingdirectory', start]
+            return ['kdialog', '--title', prompt, '--getexistingdirectory', start]
     return None
 
 
-def browse(start):
+def browse(start, prompt=PROMPT):
     """Show a folder dialog; returns the chosen folder, or None when cancelled."""
-    command = browse_command(start)
+    command = browse_command(start, prompt)
     if not command:
         raise JobError('No folder dialog is available here. Type the path of the folder instead.')
     if not _browse_lock.acquire(blocking=False):
