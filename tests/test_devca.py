@@ -353,6 +353,27 @@ class MoveTest(unittest.TestCase):
         other.delete(cert_id)
         self.assertEqual(ca.list(), [])
 
+    def test_empty_mount_point_gets_no_new_ca(self):
+        DevCA().move(self.new)  # even before the first use
+        ca = DevCA()
+        self.assertTrue(ca.state()['exists'])
+        real = devca._lock_dir
+
+        def empty():
+            for name in os.listdir(self.new):
+                devca._remove(os.path.join(self.new, name))
+
+        def lock(*args, **kwargs):  # unmounted just before the lock
+            empty()
+            return real(*args, **kwargs)
+        with mock.patch.object(devca, '_lock_dir', lock), self.assertRaisesRegex(DevCAError, 'cannot be found'):
+            ca.ensure_root()
+        empty()
+        for call in (ca.ensure_root, DevCA().ensure_root, ca.state):
+            with self.assertRaisesRegex(DevCAError, 'cannot be found'):
+                call()
+        self.assertEqual(os.listdir(self.new), [])
+
     def test_folder_that_goes_missing_before_the_lock(self):
         ca = DevCA()
         ca.ensure_root()

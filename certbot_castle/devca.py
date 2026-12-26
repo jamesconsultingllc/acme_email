@@ -340,11 +340,13 @@ class DevCA:
         located = self._located()
         if located != self.dir:
             self._use(located)
-        if self.home not in (None, located) and not os.path.isdir(located):
-            # Never replaced silently: this computer trusts the CA that is there.
+        # Every move takes a CA along. The folder alone proves nothing: the place where
+        # a drive was mounted can stay behind, empty.
+        if self.home not in (None, located) and not self.exists():
+            # Never replaced silently: this computer trusts the CA that was there.
             raise MissingFolderError(
-                'The development CA was moved to %s, which cannot be found now. Connect the drive '
-                'it is on. If the folder is gone, delete %s to start with a new CA.'
+                'The development CA was moved to %s, but it cannot be found there now. Connect the '
+                'drive it is on. If it is gone, delete %s to start with a new CA.'
                 % (located, os.path.join(self.home, LOCATION_FILE)))
 
     @contextlib.contextmanager
@@ -383,8 +385,10 @@ class DevCA:
             f = _lock_dir(self.dir, deadline, create=self.home in (None, self.dir))
             if f is None:
                 continue
+            locked = self.dir
             try:
-                if self._located() == self.dir:
+                self._follow()
+                if self.dir == locked:
                     return f
             except BaseException:
                 f.close()
@@ -416,6 +420,7 @@ class DevCA:
             if _is_inside(target, old) or _is_inside(old, target):
                 raise DevCAError('Choose a folder that is neither inside %s nor contains it.' % old)
             self._check_empty(target)
+            self._ensure_root()  # see _follow()
             existed = os.path.isdir(target)
             try:
                 # Locked until the move is done or undone, so that no other program can
