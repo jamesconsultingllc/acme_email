@@ -255,6 +255,27 @@ class MoveTest(unittest.TestCase):
             self.assertEqual(other.dir, self.home)
         self.assertEqual(other.state()['dir'], self.new)
 
+    def test_overlapping_folders_are_refused(self):
+        ca, other = DevCA(), DevCA()
+        ca.ensure_root()
+        ca.move(self.new)
+        for target in (os.path.join(self.new, 'certs', 'x'), os.path.dirname(self.new)):
+            with self.assertRaisesRegex(DevCAError, 'neither inside'):
+                other.move(target)
+        self.assertTrue(DevCA().exists())
+
+    def test_pinned(self):
+        ca, other = DevCA(), DevCA()
+        ca.ensure_root()
+        ca.move(self.new)
+        with other.pinned() as folder:
+            self.assertEqual(folder, self.new)
+            with mock.patch.object(devca, 'LOCK_TIMEOUT', 0.1), self.assertRaises(DevCAError):
+                ca.move(self.home)
+        shutil.rmtree(self.new)
+        with other.pinned() as folder:  # a missing drive does not get in the way
+            self.assertEqual(folder, self.new)
+
     def test_no_move_inside_exclusive(self):
         ca = DevCA()
         with ca.exclusive(), self.assertRaises(RuntimeError):

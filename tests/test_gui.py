@@ -441,6 +441,15 @@ class GuiTest(unittest.TestCase):
             self.assertEqual(self.download('/api/dev/root')[0].status, 200)
             DevCA().move(os.path.join(base, 'again'))
             self.assertEqual(self.download('/api/dev/localhost/pfx')[0].status, 200)
+            # So are the checks of either folder, here before anything refreshed the location.
+            DevCA().move(os.path.join(base, 'third'))
+            response, data = self.call('POST', '/api/folder', dict(path=base + '/third/x', copy=False))
+            self.assertEqual(response.status, 400)
+            self.assertIn('development certificates', json.loads(data)['error'])
+            DevCA().move(os.path.join(base, 'again'))
+            response, data = self.call('POST', '/api/dev/folder', dict(path=base + '/again/certs/x'))
+            self.assertEqual(response.status, 400)
+            self.assertIn('neither inside', json.loads(data)['error'])
             # A link must not lead the key into a protected folder.
             chosen, program = os.path.join(base, 'chosen'), os.path.join(base, 'program')
             os.makedirs(chosen)

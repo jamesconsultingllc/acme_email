@@ -59,6 +59,10 @@ class DevCAError(Exception):
     """The operation cannot be done; the message is shown to the user."""
 
 
+class MissingFolderError(DevCAError):
+    """The CA was moved to a folder that is not there now."""
+
+
 def default_dir():
     """Per-user directory, so the root key cannot end up in a project checkout."""
     if sys.platform.startswith('win'):
@@ -150,6 +154,11 @@ def _remove(path):
 
 def _same_path(a, b):
     return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def _is_inside(path, folder):
+    path, folder = (os.path.normcase(os.path.realpath(p)) for p in (path, folder))
+    return path.startswith(folder.rstrip(os.sep) + os.sep)
 
 
 def try_lock(f):
@@ -304,7 +313,7 @@ class DevCA:
             raise DevCAError('%s does not name a folder.' % path)
         return located
 
-    def _refresh(self):
+    def refresh(self):
         """Follow a move before reading, without waiting for a change in progress.
 
         Another thread that is changing the CA must keep the folder it has locked.
@@ -323,7 +332,7 @@ class DevCA:
             self._use(located)
         if self.home not in (None, located) and not os.path.isdir(located):
             # Never replaced silently: this computer trusts the CA that is there.
-            raise DevCAError(
+            raise MissingFolderError(
                 'The development CA was moved to %s, which cannot be found now. Connect the drive '
                 'it is on. If the folder is gone, delete %s to start with a new CA.'
                 % (located, os.path.join(self.home, LOCATION_FILE)))
@@ -344,6 +353,16 @@ class DevCA:
                     yield  # closing the file releases the lock
                 finally:
                     self._held = False
+
+    @contextlib.contextmanager
+    def pinned(self):
+        """Yield the folder of the CA, which stays there during the block."""
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(self._lock)
+            # A folder that is missing cannot be moved, so it needs no lock.
+            with contextlib.suppress(MissingFolderError):
+                stack.enter_context(self.exclusive())
+            yield self.dir
 
     def _locked_file(self):
         deadline = time.monotonic() + LOCK_TIMEOUT
@@ -380,6 +399,8 @@ class DevCA:
             old = self.dir
             if _same_path(target, old):
                 raise DevCAError('The development certificates are already in %s.' % old)
+            if _is_inside(target, old) or _is_inside(old, target):
+                raise DevCAError('Choose a folder that is neither inside %s nor contains it.' % old)
             self._check_empty(target)
             existed = os.path.isdir(target)
             try:
@@ -634,7 +655,7 @@ class DevCA:
                     dict(self._info(cert_id), names=entry['names'])).encode('utf-8'), 0o644)
 
     def list(self):
-        self._refresh()
+        self.refresh()
         entries = [self.get(cert_id) for cert_id in self._ids()]
         return sorted(entries, key=lambda e: e.get('not_after') or '')
 
@@ -748,7 +769,7 @@ class DevCA:
         return problems
 
     def state(self):
-        self._refresh()
+        self.refresh()
         root = self.root()
         return dict(exists=root is not None, trusted=self.is_trusted(), dir=self.dir,
                     can_move=self.home is not None,

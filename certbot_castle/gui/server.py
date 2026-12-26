@@ -191,6 +191,8 @@ class App:
     def move_development(self, path):
         """Move the development CA and its certificates to the folder the user asked for."""
         with self.folder_lock:
+            self.devca.refresh()  # another copy may have moved it
+
             def check(folder):
                 return folders.check_new_folder(folder, self.devca.dir, self.protected,
                                                 'folder for development certificates')
@@ -276,9 +278,9 @@ class App:
         """Switch to another certificate folder, copying the current data there if asked."""
         if not isinstance(copy, bool):
             raise JobError('Malformed request.')
-        with self.folder_lock:
+        with self.folder_lock, self.devca.pinned() as devca_dir:
             new = folders.check_new_folder(path, self.config_dir, self.protected + [
-                (self.devca.dir, 'Choose a folder outside the one for development certificates.')])
+                (devca_dir, 'Choose a folder outside the one for development certificates.')])
             self.jobs.while_idle(lambda: self._switch_folder(new, copy))
         return dict(config_dir=new, copied=copy)
 
