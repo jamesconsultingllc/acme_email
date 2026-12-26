@@ -32,10 +32,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from certbot_castle import __version__
-from certbot_castle.devca import DevCA, DevCAError
+from certbot_castle.devca import DevCA, DevCAError, parse_names
 from certbot_castle.gui import certs, folders, instance
 from certbot_castle.gui.instance import COOKIE, KEY_HEADER, LAUNCHER_HEADER
 from certbot_castle.gui.jobs import JobError, JobManager, build_job
+from certbot_castle.hosts import HostsError, HostsFile
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static')
 PROGRAM_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -59,7 +60,8 @@ class NotFound(Exception):
 
 class App:
     def __init__(self, config_dir=None, work_dir=None, logs_dir=None, port=0,
-                 worker_cmd=None, ca_dir=None, folder_setting=None, on_folder_change=None):
+                 worker_cmd=None, ca_dir=None, folder_setting=None, on_folder_change=None,
+                 hosts_path=None):
         base = os.getcwd()
         self.config_dir = os.path.abspath(config_dir or base)
         self.dirs = dict(
@@ -67,6 +69,7 @@ class App:
             work_dir=os.path.abspath(work_dir or os.path.join(base, 'workdir')),
             logs_dir=os.path.abspath(logs_dir or os.path.join(base, 'logs')))
         self.devca = DevCA(ca_dir)
+        self.hosts = HostsFile(hosts_path)
         # A folder chosen in the page is written here, so the launcher uses it next time.
         self.folder_setting = folder_setting
         self.on_folder_change = on_folder_change
@@ -182,6 +185,58 @@ class App:
                     can_browse=folders.browse_command(self.config_dir) is not None,
                     remembers_folder=bool(self.folder_setting),
                     job=current.summary() if current else None)
+
+    def development(self):
+        """The development CA, its certificates and whether their names point here."""
+        entries = self.devca.list()
+        hosts = dict(path=self.hosts.path, writable=self.hosts.writable(), error=None)
+        for entry in entries:
+            try:
+                entry['hosts'] = self.hosts.state(entry['names'])
+            except HostsError as e:
+                entry['hosts'] = None
+                hosts['error'] = str(e)
+        return dict(ca=self.devca.state(), certificates=entries, hosts=hosts)
+
+    def create_development(self, names, passphrase, use_hosts):
+        if use_hosts:
+            self.hosts.check(parse_names(names))  # before anything is created
+        cert = self.devca.issue(names, passphrase=passphrase)
+        return dict(cert, problems=self._hosts_problems(self.hosts.add, cert['names'], use_hosts))
+
+    def delete_development(self, cert_id):
+        names = self.devca.get(cert_id)['names']
+        self.devca.delete(cert_id)
+        return dict(problems=self._hosts_problems(self.hosts.remove, self._only_in(cert_id, names)))
+
+    def set_hosts(self, cert_id, wanted):
+        cert = self.devca.get(cert_id)
+        if cert['status'] == 'unreadable':
+            raise DevCAError('This certificate cannot be read.')
+        # The certificate file is not protected, so its names are checked again.
+        names = parse_names(cert['names'])
+        if wanted:
+            self.hosts.add(names)
+        else:
+            self.hosts.remove(names)
+        return dict(problems=[])
+
+    def _only_in(self, cert_id, names):
+        """The names that no other certificate uses."""
+        others = {name for entry in self.devca.list() if entry['id'] != cert_id
+                  for name in entry['names']}
+        return [name for name in names if name not in others]
+
+    @staticmethod
+    def _hosts_problems(change, names, wanted=True):
+        """The certificate is already changed, so a failure here is only reported."""
+        if not wanted or not names:
+            return []
+        try:
+            change(names)
+        except HostsError as e:
+            return [str(e)]
+        return []
 
     def change_folder(self, path, copy):
         """Switch to another certificate folder, copying the current data there if asked."""
@@ -373,7 +428,7 @@ def _make_handler(app):
                 return self._json(dict(certificates=certs.list_certificates(app.config_dir)))
 
             if path == '/api/dev':
-                return self._json(dict(ca=app.devca.state(), certificates=app.devca.list()))
+                return self._json(app.development())
 
             parts = [unquote(p) for p in path.split('/')[1:]]
             if len(parts) == 3 and parts[:2] == ['api', 'jobs']:
@@ -394,11 +449,14 @@ def _make_handler(app):
                 if not isinstance(names, list):
                     raise JobError('Malformed request.')
                 passphrase = payload.get('passphrase')
-                return self._json(app.devca.issue(
-                    names, passphrase=str(passphrase) if passphrase else None), 201)
+                return self._json(app.create_development(
+                    names, str(passphrase) if passphrase else None, payload.get('hosts') is True), 201)
             if action == 'delete':
-                app.devca.delete(str(payload.get('id')))
-                return self._json(dict(ok=True))
+                return self._json(app.delete_development(str(payload.get('id'))))
+            if action == 'hosts':
+                if not isinstance(payload.get('add'), bool):
+                    raise JobError('Malformed request.')
+                return self._json(app.set_hosts(str(payload.get('id')), payload['add']))
             if action in ('trust', 'untrust'):
                 commands, problems = app.devca.set_trust(action == 'trust', interactive=False)
                 return self._json(dict(problems=problems, commands=[
@@ -463,7 +521,7 @@ def _make_handler(app):
                         return self._json(dict(ok=True))
             except NotFound as e:
                 return self._error(404, str(e))
-            except (JobError, DevCAError) as e:
+            except (JobError, DevCAError, HostsError) as e:
                 return self._error(400, str(e))
             return self._error(404, 'Not found.')
 

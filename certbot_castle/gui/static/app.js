@@ -273,7 +273,10 @@
   function devAction(action, payload, errorEl) {
     showError(errorEl, '');
     return request('POST', '/api/dev/' + action, payload).then(function (data) {
-      return loadDevelopment().then(function () { return data; });
+      return loadDevelopment().then(function () {
+        if (data.problems && data.problems.length) showError($('dev-page-error'), data.problems.join('\n'));
+        return data;
+      });
     }).catch(function (e) { showError(errorEl, e.message); return null; });
   }
 
@@ -281,7 +284,6 @@
     button.disabled = true;
     devAction(action, {}, $('dev-page-error')).then(function (data) {
       button.disabled = false;
-      if (data && data.problems.length) showError($('dev-page-error'), data.problems.join('\n'));
       if (!data || !data.commands.length) return;
       var panel = $('dev-ca');
       panel.appendChild(h('p', { text: 'This needs administrator rights. Run these commands in a terminal, then check again:' }));
@@ -317,7 +319,7 @@
     }
   }
 
-  function devCard(cert) {
+  function devCard(cert, hosts) {
     var card = h('article', { class: 'cert ' + cert.status },
       h('div', { class: 'cert-top' }, h('h2', { class: 'cert-emails', text: cert.names.join(', ') }),
         h('span', { class: 'cert-state', text: stateText(cert) })));
@@ -333,6 +335,12 @@
         showError($('dev-error'), 'Enter the passphrase for the new .pfx, then create the certificate again.');
         devForm.elements.passphrase.focus();
       } }));
+      if (hosts.writable && cert.hosts !== null) {
+        actions.appendChild(h('button', { type: 'button', class: 'btn',
+          text: cert.hosts ? 'Remove from hosts file' : 'Point to this computer', onclick: function () {
+            devAction('hosts', { id: cert.id, add: !cert.hosts }, $('dev-page-error'));
+          } }));
+      }
     }
     actions.appendChild(h('button', { type: 'button', class: 'btn danger', text: 'Delete', onclick: function () {
       if (window.confirm('Delete the certificate and private key for ' + cert.names.join(', ') + '?')) {
@@ -345,6 +353,7 @@
     fact(facts, 'Private key', cert.key_path, true);
     fact(facts, 'PFX', cert.pfx_path, true);
     fact(facts, 'SHA-256 fingerprint', cert.fingerprint, true);
+    if (cert.hosts) card.appendChild(h('p', { class: 'hint', text: 'These names point to this computer in your hosts file.' }));
     card.appendChild(h('details', {}, h('summary', { text: 'File locations' }), facts));
     return card;
   }
@@ -354,7 +363,10 @@
       renderCA(data.ca);
       var list = $('dev-list');
       list.textContent = '';
-      data.certificates.forEach(function (cert) { list.appendChild(devCard(cert)); });
+      data.certificates.forEach(function (cert) { list.appendChild(devCard(cert, data.hosts)); });
+      $('dev-hosts').hidden = !data.hosts.writable;
+      $('dev-hosts-help').hidden = data.hosts.writable;
+      if (data.hosts.error) showError($('dev-page-error'), data.hosts.error);
     }).catch(function (e) { showError($('dev-page-error'), e.message); });
   }
 
@@ -362,7 +374,8 @@
     event.preventDefault();
     devAction('create', {
       names: devForm.elements.names.value.split(/[\s,;]+/).filter(Boolean),
-      passphrase: devForm.elements.passphrase.value
+      passphrase: devForm.elements.passphrase.value,
+      hosts: !$('dev-hosts').hidden && devForm.elements.hosts.checked
     }, $('dev-error')).then(function (cert) { if (cert) devForm.reset(); });
   });
 

@@ -64,7 +64,8 @@ class GuiTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.dir, True)
         self.app = App(config_dir=self.dir, work_dir=os.path.join(self.dir, 'work'),
                        logs_dir=os.path.join(self.dir, 'logs'), worker_cmd=WORKER,
-                       ca_dir=os.path.join(self.dir, 'devca'))
+                       ca_dir=os.path.join(self.dir, 'devca'),
+                       hosts_path=os.path.join(self.dir, 'hosts'))
         self.app.serve_in_thread()
         self.addCleanup(self.app.close)
         self.cookie = '%s=%s' % (COOKIE, self.app.session)
@@ -527,7 +528,7 @@ class GuiTest(unittest.TestCase):
         def issue(*_, **__):
             entered.set()
             leave.wait(10)
-            return dict(id='x')
+            return dict(id='x', names=['x.test'])
         with mock.patch.object(self.app.devca, 'issue', issue):
             create = threading.Thread(target=self.call, args=(
                 'POST', '/api/dev/create', dict(names=['x.test'])))
@@ -652,6 +653,49 @@ class GuiTest(unittest.TestCase):
         self.assertEqual(self.call('POST', '/api/dev/create', dict(names=['x.test']), cookie=False)[0].status, 403)
         self.assertEqual(self.call('POST', '/api/dev/delete', dict(id=cert_id))[0].status, 200)
         self.assertEqual(json.loads(self.call('GET', '/api/dev')[1])['certificates'], [])
+
+    def test_development_names_in_hosts_file(self):
+        original = b'# mine\r\n10.0.0.5 intranet.test\r\n'
+        with open(self.app.hosts.path, 'wb') as f:
+            f.write(original)
+
+        def read():
+            with open(self.app.hosts.path, 'rb') as f:
+                return f.read()
+
+        def post(action, status, **body):
+            response, data = self.call('POST', '/api/dev/' + action, body)
+            self.assertEqual(response.status, status, data)
+            return json.loads(data)
+
+        def listed():
+            state = json.loads(self.call('GET', '/api/dev')[1])
+            self.assertTrue(state['hosts']['writable'])
+            return {c['id']: c['hosts'] for c in state['certificates']}
+        # Refused before a certificate is created.
+        self.assertIn('10.0.0.5', post('create', 400, names=['intranet.test'], hosts=True)['error'])
+        self.assertEqual(listed(), {})
+        plain = post('create', 201, names=['a.test', 'localhost', '*.b.test', '127.0.0.1'])
+        self.assertEqual(read(), original)
+        self.assertEqual(listed(), {'a.test': False})
+        post('hosts', 200, id=plain['id'], add=True)
+        self.assertIn(b'127.0.0.1 a.test\r\n::1 a.test\r\n', read())
+        self.assertNotIn(b'b.test', read())
+        both = post('create', 201, names=['c.test', 'a.test'], hosts=True)
+        self.assertEqual(both['problems'], [])
+        self.assertEqual(listed(), {'a.test': True, 'c.test': True})
+        # A name stays while another certificate uses it.
+        post('delete', 200, id=both['id'])
+        self.assertEqual(self.app.hosts.names(), ['a.test'])
+        post('hosts', 200, id=plain['id'], add=False)
+        self.assertEqual(read(), original)
+        post('hosts', 400, id='../x', add=True)
+        post('hosts', 400, id=plain['id'], add='yes')
+        # The certificate is kept, and the problem shown, when only the hosts file fails.
+        with mock.patch.object(self.app.hosts, '_overwrite', side_effect=PermissionError('denied')):
+            made = post('create', 201, names=['d.test'], hosts=True)
+        self.assertIn('Antivirus', made['problems'][0])
+        self.assertEqual(listed()['d.test'], False)
 
     def test_failure_and_cancel(self):
         body = dict(command='cert', emails=['me@example.com'], agree_tos=True, dry_run=True)
