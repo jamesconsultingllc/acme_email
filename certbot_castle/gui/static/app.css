@@ -249,7 +249,7 @@ dialog::backdrop { background: rgba(21, 39, 60, 0.5); }
   main { padding-top: 1.5rem; }
 }
 
-.dev-folder { margin-top: 2.2rem; }
+.folder-section { margin-top: 2.2rem; }
 .usage .steps { margin: 0.7rem 0; padding-left: 1.3rem; }
 .usage .steps li { margin: 0.25rem 0; }
 .example { margin: 0.9rem 0; }

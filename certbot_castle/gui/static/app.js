@@ -76,7 +76,7 @@
   }
 
   // ---- Views -------------------------------------------------------------
-  var views = ['certificates', 'request', 'development', 'activity', 'folder'];
+  var views = ['certificates', 'request', 'development', 'activity'];
   var stopped = false;
 
   function route() {
@@ -757,6 +757,7 @@
     var body = { path: path, copy: folderForm.elements.copy.checked };
     folderRequest('/api/folder', body, 'Switching certificate folders…', function (data) {
       setFolder(data.config_dir);
+      loadCertificates();
       folderForm.elements.path.value = '';
       folderStatus.classList.add('success');
       folderStatus.textContent = (data.copied ? 'Your certificates were copied. ' : '') +

@@ -52,7 +52,7 @@ The first time, a folder dialog asks where to keep your certificates and private
 The launcher remembers the folder and asks again only if the folder disappears.
 
 ### Change the certificate folder
-Open **Certificate folder** in the interface's menu. It shows where your certificates are stored. Type a new path or choose **Browse** to open a separate folder picker where available. On Windows, press **Alt+Tab** to switch to the folder picker if it is behind your browser.
+Go to **Certificate folder** at the bottom of the *Certificates* page. It shows where your certificates are stored. Type a new path or choose **Browse** to open a separate folder picker where available. On Windows, press **Alt+Tab** to switch to the folder picker if it is behind your browser.
 
 Choosing a folder only fills in the path. To switch, choose **Use this folder**:
 
@@ -104,7 +104,7 @@ Without `pywebview`, or with `--browser`, the interface opens in your default br
 usage: gui.py [-h] [-c CONFIG_DIR] [-w WORK_DIR] [-l LOGS_DIR] [--ca-dir CA_DIR] [--port PORT] [--browser] [--no-open] [--tray] [--url-file URL_FILE] [--folder-setting FOLDER_SETTING] [--log-file LOG_FILE]
 ```
 
-`--tray` runs it in the background with the icon described above; it needs `pip3 install ".[tray]"`. `gui.py` uses the same directories as `cli.py` (the current directory by default), so certificates obtained with either one appear in both. Run it from the source checkout, next to `cli.py`. When you start it by hand, a folder chosen under **Certificate folder** applies only until it stops; next time, pass the new folder with `-c`.
+`--tray` runs it in the background with the icon described above; it needs `pip3 install ".[tray]"`. `gui.py` uses the same directories as `cli.py` (the current directory by default), so certificates obtained with either one appear in both. Run it from the source checkout, next to `cli.py`. When you start it by hand, a folder chosen under **Certificate folder** on the *Certificates* page applies only until it stops; next time, pass the new folder with `-c`.
 
 The interface is served only on `127.0.0.1` and is reachable only through a secret sign-in link that works once. When you start it by hand it prints a link, and another each time you press Enter; the launchers pass a new one to your browser each time you open the interface. Bookmarking the page works only until the interface stops. It runs the same code as `cli.py` on your computer: private keys, passphrases and mailbox passwords are never sent anywhere other than the mail and ACME servers you configure.
 
@@ -132,7 +132,7 @@ On the page, **How to use it** on each certificate shows examples for ASP.NET Co
 ```
 
 Notes:
-- **Keep `rootCA-key.pem` private.** Whoever has it can impersonate any site to a computer that trusts the CA. It is stored in a per-user directory (`~/.local/share/acme-email-devca`, `~/Library/Application Support/acme-email-devca` or `%LOCALAPPDATA%\acme-email-devca`), not in the project. To keep it elsewhere, use **Development certificate folder** under *Local development*: it moves the CA and its certificates, and `devcert.py` finds them there too, through a file named `location` in the per-user directory. Then change the paths in your apps.
+- **Keep `rootCA-key.pem` private.** Whoever has it can impersonate any site to a computer that trusts the CA. It is stored in a per-user directory (`~/.local/share/acme-email-devca`, `~/Library/Application Support/acme-email-devca` or `%LOCALAPPDATA%\acme-email-devca`), not in the project. To keep it elsewhere, use **Development certificate folder** at the bottom of the *Local development* page: it moves the CA and its certificates, and `devcert.py` finds them there too, through a file named `location` in the per-user directory. Then change the paths in your apps.
 - Names other than `localhost` need an entry in the hosts file or a DNS record pointing to your computer. On Windows, tick **Point these names to this computer** in the graphical interface to add them to the hosts file (`127.0.0.1` and `::1`), or use the button on an existing certificate. While they are there, your computer cannot reach a live site with the same name. Only lines between `# ACME Email start` and `# ACME Email end` are changed, and the previous version is kept as `hosts.acme-email.bak` in the same folder, next to an empty `hosts.acme-email.lock`. Deleting the certificate removes its names; uninstalling the program does not, so delete the certificates or use **Remove from hosts file** first. Wildcards cannot be added.
 - On Linux, `trust` uses `sudo`. Chrome and Firefox keep their own list there, which is updated if `certutil` (package `libnss3-tools` or `nss-tools`) is installed.
 - To use a certificate from a phone, container or WSL, install `rootCA.pem` there as well.
